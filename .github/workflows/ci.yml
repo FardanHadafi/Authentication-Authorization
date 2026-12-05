@@ -37,8 +37,14 @@ jobs:
       - name: Build Go Backend
         run: go build -v ./...
 
-      - name: Run Go Tests
-        run: go test -v ./...
+      - name: Run Go Tests (Race Detector & Coverage)
+        run: go test -race -cover -v ./...
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run Vulnerability Check (govulncheck)
+        run: govulncheck ./...
 
   frontend:
     name: Frontend CI (SvelteKit)

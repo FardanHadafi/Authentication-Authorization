@@ -13,6 +13,11 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const (
+	maxAuditIPAddressLen = 45
+	maxAuditUserAgentLen = 512
+)
+
 type AuditEntry struct {
 	ActorID      *uuid.UUID
 	ActorEmail   string
@@ -38,7 +43,7 @@ type asyncAuditLogger struct {
 	wg      sync.WaitGroup
 	done    chan struct{}
 	closed  bool
-	mu      sync.Mutex
+	mu      sync.RWMutex
 }
 
 func NewAuditLogger(querier db.Querier, logger *slog.Logger, bufferSize int) AuditLogger {
@@ -59,6 +64,13 @@ func NewAuditLogger(querier db.Querier, logger *slog.Logger, bufferSize int) Aud
 	return al
 }
 
+func truncateString(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}
+
 func (al *asyncAuditLogger) worker() {
 	defer al.wg.Done()
 
@@ -75,7 +87,7 @@ func (al *asyncAuditLogger) worker() {
 				al.logger.Error("failed to write audit log to database", "action", params.Action, "error", err)
 			}
 		case <-al.done:
-			// Drain sisa antrean sebelum selesai
+			// Drain remaining queued entries before exiting
 			for {
 				select {
 				case params, ok := <-al.queue:
@@ -83,7 +95,9 @@ func (al *asyncAuditLogger) worker() {
 						return
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-					_, _ = al.querier.CreateAuditLog(ctx, params)
+					if _, err := al.querier.CreateAuditLog(ctx, params); err != nil && al.logger != nil {
+						al.logger.Error("failed to flush audit log during shutdown", "action", params.Action, "error", err)
+					}
 					cancel()
 				default:
 					return
@@ -97,13 +111,6 @@ func (al *asyncAuditLogger) Log(ctx context.Context, entry AuditEntry) {
 	if al == nil || al.querier == nil {
 		return
 	}
-
-	al.mu.Lock()
-	if al.closed {
-		al.mu.Unlock()
-		return
-	}
-	al.mu.Unlock()
 
 	if ctx != nil {
 		clientInfo := GetClientInfo(ctx)
@@ -132,6 +139,9 @@ func (al *asyncAuditLogger) Log(ctx context.Context, entry AuditEntry) {
 	if entry.UserAgent == "" {
 		entry.UserAgent = "unknown"
 	}
+
+	entry.IPAddress = truncateString(entry.IPAddress, maxAuditIPAddressLen)
+	entry.UserAgent = truncateString(entry.UserAgent, maxAuditUserAgentLen)
 
 	var actorUUID pgtype.UUID
 	if entry.ActorID != nil {
@@ -163,6 +173,14 @@ func (al *asyncAuditLogger) Log(ctx context.Context, entry AuditEntry) {
 		Metadata:     metaBytes,
 	}
 
+	// Hold RLock across channel send so Shutdown cannot close al.queue concurrently (eliminates send-on-closed panic).
+	al.mu.RLock()
+	defer al.mu.RUnlock()
+
+	if al.closed {
+		return
+	}
+
 	select {
 	case al.queue <- params:
 	default:
@@ -179,10 +197,9 @@ func (al *asyncAuditLogger) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	al.closed = true
-	al.mu.Unlock()
-
 	close(al.done)
 	close(al.queue)
+	al.mu.Unlock()
 
 	ch := make(chan struct{})
 	go func() {

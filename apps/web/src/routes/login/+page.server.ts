@@ -1,158 +1,120 @@
-import { LoginSchema } from "#lib/schemas/auth.ts";
-import { fail, redirect, type Actions } from "@sveltejs/kit";
-import type { PageServerLoad } from "./$types";
-import * as v from "valibot";
-
-const API_URL = import.meta.env.VITE_API_URL!;
+import { LoginSchema } from '#lib/schemas/auth.ts';
+import {
+	buildBackendHeaders,
+	getApiUrl,
+	parseApiError,
+	setAuthCookies
+} from '#lib/server/api.ts';
+import { fail, redirect, type Actions } from '@sveltejs/kit';
+import type { PageServerLoad } from './$types';
+import * as v from 'valibot';
 
 export const load: PageServerLoad = async ({ locals, url }) => {
-  if (locals.user) {
-    redirect(303, "/dashboard");
-  }
+	if (locals.user) {
+		redirect(303, '/dashboard');
+	}
 
-  return {
-    resetSuccess: url.searchParams.get("reset") === "true"
-  };
+	return {
+		resetSuccess: url.searchParams.get('reset') === 'true'
+	};
 };
 
 export const actions: Actions = {
-  login: async ({ request, fetch, cookies }) => {
-    const formData = await request.formData();
-    const result = v.safeParse(LoginSchema, Object.fromEntries(formData));
-    if (!result.success) {
-      return fail(400, {
-        errors: v.flatten<typeof LoginSchema>(result.issues).nested
-      });
-    }
+	login: async (event) => {
+		const { request, fetch, cookies } = event;
+		const formData = await request.formData();
+		const result = v.safeParse(LoginSchema, Object.fromEntries(formData));
+		if (!result.success) {
+			return fail(400, {
+				errors: v.flatten<typeof LoginSchema>(result.issues).nested
+			});
+		}
 
-    try {
-      // 1. Teruskan ke Go backend API
-      const response = await fetch(`${API_URL}/auth/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email: result.output.email,
-          password: result.output.password,
-        })
-      });
+		try {
+			const response = await fetch(`${getApiUrl()}/auth/login`, {
+				method: 'POST',
+				headers: buildBackendHeaders(event, { 'Content-Type': 'application/json' }),
+				body: JSON.stringify({
+					email: result.output.email,
+					password: result.output.password
+				})
+			});
 
-      if (!response.ok) {
-        const { error } = await response.json();
-        return fail(response.status, { message: error || "Login Gagal" });
-      }
+			if (!response.ok) {
+				const message = await parseApiError(response, 'Login gagal');
+				return fail(response.status, { message });
+			}
 
-      const data = await response.json();
+			const data = await response.json();
 
-      // Cek apakah akun membutuhkan verifikasi MFA (Step-Up Challenge)
-      if (data.mfa_required) {
-        return {
-          mfaRequired: true,
-          mfaToken: data.mfa_token,
-          email: result.output.email
-        };
-      }
+			if (data.mfa_required) {
+				return {
+					mfaRequired: true as const,
+					mfaToken: String(data.mfa_token || ''),
+					email: result.output.email,
+					message: undefined as string | undefined
+				};
+			}
 
-      // 2. Pasang httpOnly cookie ke browser client melalui SvelteKit BFF
-      const isProduction = import.meta.env.PROD;
+			setAuthCookies(cookies, data.access_token, data.refresh_token);
+		} catch {
+			return fail(500, { message: 'Gagal terhubung dengan server backend' });
+		}
 
-      if (data.access_token) {
-        cookies.set("access_token", data.access_token, {
-          path: "/",
-          httpOnly: true,
-          secure: isProduction,
-          sameSite: "lax",
-          maxAge: 15 * 60
-        });
-      }
+		redirect(303, '/dashboard');
+	},
 
-      if (data.refresh_token) {
-        cookies.set("refresh_token", data.refresh_token, {
-          path: "/",
-          httpOnly: true,
-          secure: isProduction,
-          sameSite: "lax",
-          maxAge: 7 * 24 * 60 * 60
-        });
-      }
-    } catch {
-      // Return fail saat jaringan/server terputus agar tidak meluncur ke redirect di bawah
-      return fail(500, { message: "Gagal terhubung dengan server backend" });
-    }
+	verifyMfa: async (event) => {
+		const { request, fetch, cookies } = event;
+		const formData = await request.formData();
+		const mfaToken = (formData.get('mfa_token') as string)?.trim();
+		const code = (formData.get('code') as string)?.trim();
+		const recoveryCode = (formData.get('recovery_code') as string)?.trim();
 
-    // 3. Arahkan pengguna ke halaman dashboard setelah login berhasil
-    redirect(303, "/dashboard");
-  },
+		if (!mfaToken) {
+			return fail(400, {
+				message: 'Sesi verifikasi 2FA tidak valid atau sudah kedaluwarsa'
+			});
+		}
 
-  verifyMfa: async ({ request, fetch, cookies }) => {
-    const formData = await request.formData();
-    const mfaToken = (formData.get("mfa_token") as string)?.trim();
-    const code = (formData.get("code") as string)?.trim();
-    const recoveryCode = (formData.get("recovery_code") as string)?.trim();
+		if (!code && !recoveryCode) {
+			return fail(400, {
+				mfaRequired: true,
+				mfaToken,
+				message: 'Masukkan 6-digit kode verifikasi atau kode pemulihan'
+			});
+		}
 
-    if (!mfaToken) {
-      return fail(400, {
-        message: "Sesi verifikasi 2FA tidak valid atau sudah kedaluwarsa"
-      });
-    }
+		try {
+			const response = await fetch(`${getApiUrl()}/auth/mfa/verify`, {
+				method: 'POST',
+				headers: buildBackendHeaders(event, { 'Content-Type': 'application/json' }),
+				body: JSON.stringify({
+					mfa_token: mfaToken,
+					code: code || undefined,
+					recovery_code: recoveryCode || undefined
+				})
+			});
 
-    if (!code && !recoveryCode) {
-      return fail(400, {
-        mfaRequired: true,
-        mfaToken,
-        message: "Masukkan 6-digit kode verifikasi atau kode pemulihan"
-      });
-    }
+			if (!response.ok) {
+				const message = await parseApiError(response, 'Kode verifikasi 2FA tidak valid');
+				return fail(response.status, {
+					mfaRequired: true,
+					mfaToken,
+					message
+				});
+			}
 
-    try {
-      const response = await fetch(`${API_URL}/auth/mfa/verify`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mfa_token: mfaToken,
-          code: code || undefined,
-          recovery_code: recoveryCode || undefined
-        })
-      });
+			const data = await response.json();
+			setAuthCookies(cookies, data.access_token, data.refresh_token);
+		} catch {
+			return fail(500, {
+				mfaRequired: true,
+				mfaToken,
+				message: 'Gagal terhubung dengan server backend'
+			});
+		}
 
-      if (!response.ok) {
-        const { error } = await response.json();
-        return fail(response.status, {
-          mfaRequired: true,
-          mfaToken,
-          message: error || "Kode verifikasi 2FA tidak valid"
-        });
-      }
-
-      const data = await response.json();
-      const isProduction = import.meta.env.PROD;
-
-      if (data.access_token) {
-        cookies.set("access_token", data.access_token, {
-          path: "/",
-          httpOnly: true,
-          secure: isProduction,
-          sameSite: "lax",
-          maxAge: 15 * 60
-        });
-      }
-
-      if (data.refresh_token) {
-        cookies.set("refresh_token", data.refresh_token, {
-          path: "/",
-          httpOnly: true,
-          secure: isProduction,
-          sameSite: "lax",
-          maxAge: 7 * 24 * 60 * 60
-        });
-      }
-    } catch {
-      return fail(500, {
-        mfaRequired: true,
-        mfaToken,
-        message: "Gagal terhubung dengan server backend"
-      });
-    }
-
-    redirect(303, "/dashboard");
-  }
+		redirect(303, '/dashboard');
+	}
 };

@@ -5,9 +5,9 @@ import adapter from '@sveltejs/adapter-vercel';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
 	plugins: [
-		svelteDevtools(),
+		...(mode === 'development' ? [svelteDevtools()] : []),
 		enhancedImages(),
 		tailwindcss(),
 		sveltekit({
@@ -19,5 +19,5 @@ export default defineConfig({
 			adapter: adapter()
 		})
 	],
-	devtools: { apply: 'serve', clientAuth: true }
-});
+	...(mode === 'development' ? { devtools: { apply: 'serve', clientAuth: true } } : {})
+}));

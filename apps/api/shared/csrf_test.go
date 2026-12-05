@@ -208,3 +208,23 @@ func TestCSRFMiddleware_EnforceDoubleSubmit(t *testing.T) {
 		t.Errorf("expected 200 when matching cookie and header, got %d", rec2.Code)
 	}
 }
+
+func TestNewCSRFConfig_ProductionExcludesLocalhost(t *testing.T) {
+	prodCfg := NewCSRFConfig(Config{
+		AppEnv:      "production",
+		AppURL:      "https://api.example.com",
+		FrontendURL: "https://app.example.com",
+	})
+
+	for _, origin := range prodCfg.AllowedOrigins {
+		if origin == "http://localhost:5173" || origin == "http://localhost:8080" {
+			t.Fatalf("production CSRF config must not allow localhost origin %q", origin)
+		}
+	}
+	if prodCfg.AllowMissingOrigin {
+		t.Errorf("expected AllowMissingOrigin=false in production")
+	}
+	if !prodCfg.EnforceDoubleSubmit {
+		t.Errorf("expected EnforceDoubleSubmit=true in production")
+	}
+}

@@ -33,7 +33,7 @@ func TestTracingMiddleware(t *testing.T) {
 		tracingMw,
 	)
 
-	req := httptest.NewRequest("GET", "/api/test-trace", nil)
+	req := httptest.NewRequest("GET", "/api/test-trace?token=super-secret-token-value", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
@@ -47,13 +47,18 @@ func TestTracingMiddleware(t *testing.T) {
 		t.Fatalf("expected X-Trace-ID header in response")
 	}
 
-	// 2. Verifikasi span tersimpan di recorder
+	// 2. Verifikasi span tersimpan di recorder dan query secret TIDAK bocor
 	spans := sr.Ended()
 	if len(spans) != 1 {
 		t.Fatalf("expected 1 ended span, got %d", len(spans))
 	}
 
 	span := spans[0]
+	for _, attr := range span.Attributes() {
+		if attr.Value.Emit() == "/api/test-trace?token=super-secret-token-value" || attr.Key == "http.target" {
+			t.Fatalf("query string secret leaked into span attribute %s=%s", attr.Key, attr.Value.Emit())
+		}
+	}
 	if span.Name() != "GET /api/test-trace" {
 		t.Fatalf("expected span name 'GET /api/test-trace', got %s", span.Name())
 	}

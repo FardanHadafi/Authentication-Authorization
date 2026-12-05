@@ -298,6 +298,44 @@ func TestRequireAuth(t *testing.T) {
 			t.Fatalf("expected status 401 for revoked token, got %d", rec.Code)
 		}
 	})
+
+	t.Run("accepts access_token from httpOnly cookie fallback", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+		req.AddCookie(&http.Cookie{Name: AccessTokenCookieName, Value: "valid-token"})
+		rec := httptest.NewRecorder()
+
+		handler := RequireAuth(mockTM)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected status 200 with cookie token, got %d", rec.Code)
+		}
+	})
+
+	t.Run("revocation store error fails closed with 503", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+		req.Header.Set("Authorization", "Bearer valid-token")
+		rec := httptest.NewRecorder()
+
+		errRevocation := &mockRevocationChecker{
+			isRevokedFn: func(ctx context.Context, uID uuid.UUID, v int, jti string) (bool, error) {
+				return true, errors.New("redis and db unreachable")
+			},
+		}
+
+		handler := RequireAuth(mockTM, errRevocation)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected status 503 on revocation check error, got %d", rec.Code)
+		}
+	})
 }
 
 func TestRequireRole(t *testing.T) {

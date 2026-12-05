@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
 	"authentication-authorization/shared"
 
 	"github.com/go-playground/validator/v10"
+	"github.com/google/uuid"
 )
 
 type AuthHandler interface {
@@ -23,9 +23,11 @@ type AuthHandler interface {
 	Logout(w http.ResponseWriter, r *http.Request)
 	ForgotPassword(w http.ResponseWriter, r *http.Request)
 	ResetPassword(w http.ResponseWriter, r *http.Request)
+	ChangePassword(w http.ResponseWriter, r *http.Request)
 	ResendVerificationEmail(w http.ResponseWriter, r *http.Request)
 	GetProfile(w http.ResponseWriter, r *http.Request)
 	ListUsers(w http.ResponseWriter, r *http.Request)
+	UpdateUserStatus(w http.ResponseWriter, r *http.Request)
 	ListAuditLogs(w http.ResponseWriter, r *http.Request)
 	GetCSRFToken(w http.ResponseWriter, r *http.Request)
 	GetPermissions(w http.ResponseWriter, r *http.Request)
@@ -39,318 +41,35 @@ type authHandler struct {
 	authService AuthService
 	logger      *slog.Logger
 	validator   *validator.Validate
+	cfg         shared.Config
 }
 
-func NewAuthHandler(authService AuthService, logger *slog.Logger, validator *validator.Validate) AuthHandler {
+func NewAuthHandler(authService AuthService, logger *slog.Logger, validator *validator.Validate, cfg shared.Config) AuthHandler {
+	if cfg.FrontendURL == "" {
+		cfg.FrontendURL = "http://localhost:5173"
+	}
 	return &authHandler{
 		authService: authService,
 		logger:      logger,
 		validator:   validator,
+		cfg:         cfg,
 	}
 }
 
-func (h *authHandler) Register(w http.ResponseWriter, r *http.Request) {
-	var request CreateUserRequest
-
-	// 1. Decode request body menggunakan encoding/json/v2
-	if err := json.UnmarshalRead(r.Body, &request); err != nil {
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := json.UnmarshalRead(r.Body, dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			shared.WriteError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
 		shared.WriteError(w, http.StatusBadRequest, "invalid request body")
-		return
+		return false
 	}
-
-	// 2. Validasi user request struct
-	if err := h.validator.StructCtx(r.Context(), request); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	// 3. Panggil service untuk mendaftarkan user
-	user, err := h.authService.Register(r.Context(), request)
-	if err != nil {
-		if errors.Is(err, ErrEmailAlreadyExists) {
-			shared.WriteError(w, http.StatusConflict, err.Error())
-			return
-		}
-
-		h.logger.Error("failed to register user", "error", err)
-		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-
-	// 4. Kirim response sukses (201 Created)
-	_ = shared.WriteJSON(w, http.StatusCreated, user)
+	return true
 }
 
-func (h *authHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
-	token := r.URL.Query().Get("token")
-	if token == "" {
-		shared.WriteError(w, http.StatusBadRequest, "token is required")
-		return
-	}
-
-	if err := h.authService.VerifyEmail(r.Context(), token); err != nil {
-		if errors.Is(err, ErrInvalidOrExpiredToken) {
-			shared.WriteError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		h.logger.Error("failed to verify email", "error", err)
-		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-
-	// Redirect ke frontend SvelteKit dengan query verified=true
-	frontendURL := strings.TrimRight(os.Getenv("FRONTEND_URL"), "/")
-	if frontendURL == "" {
-		frontendURL = "http://localhost:5173"
-	}
-	http.Redirect(w, r, fmt.Sprintf("%s/register?verified=true", frontendURL), http.StatusSeeOther)
-}
-
-func (h *authHandler) Login(w http.ResponseWriter, r *http.Request) {
-	var request LoginUserRequest
-
-	// Decode user request
-	if err := json.UnmarshalRead(r.Body, &request); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	// Validasi user request struct
-	if err := h.validator.StructCtx(r.Context(), request); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	// Panggil service
-	authResponse, err := h.authService.Login(r.Context(), request)
-	if err != nil {
-		if errors.Is(err, ErrInvalidCredentials) {
-			shared.WriteError(w, http.StatusUnauthorized, err.Error())
-			return
-		}
-
-		if errors.Is(err, ErrAccountNotVerified) {
-			shared.WriteError(w, http.StatusForbidden, err.Error())
-			return
-		}
-
-		h.logger.Error("failed to login", "error", err)
-		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-
-	// Pasang access dan refresh token ke dalam httpOnly cookie
-	isProd := os.Getenv("APP_ENV") == "production"
-	shared.SetAuthCookie(w, authResponse.AccessToken, authResponse.RefreshToken, isProd)
-
-	// Kirim response 200 Ok dengan payload AuthResponse
-	_ = shared.WriteJSON(w, http.StatusOK, authResponse)
-}
-
-func (h *authHandler) RefreshToken(w http.ResponseWriter, r *http.Request) {
-	var token string
-
-	// 1. Coba baca dari request body jika ada
-	if r.Body != nil && r.ContentLength > 0 {
-		var request RefreshTokenRequest
-		if err := json.UnmarshalRead(r.Body, &request); err == nil {
-			token = request.RefreshToken
-		}
-	}
-
-	// 2. Fallback baca dari httpOnly cookie jika tidak disertakan di body
-	if strings.TrimSpace(token) == "" {
-		if cookie, err := r.Cookie("refresh_token"); err == nil {
-			token = cookie.Value
-		}
-	}
-
-	token = strings.TrimSpace(token)
-	if token == "" {
-		shared.WriteError(w, http.StatusBadRequest, "refresh token is required")
-		return
-	}
-
-	authResponse, err := h.authService.RefreshToken(r.Context(), token)
-	if err != nil {
-		if errors.Is(err, ErrInvalidOrExpiredToken) {
-			shared.WriteError(w, http.StatusUnauthorized, "invalid or expired refresh token")
-			return
-		}
-
-		h.logger.Error("failed to refresh token", "error", err)
-		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-
-	// Pasang access dan refresh token baru ke httpOnly cookie (RTR)
-	isProd := os.Getenv("APP_ENV") == "production"
-	shared.SetAuthCookie(w, authResponse.AccessToken, authResponse.RefreshToken, isProd)
-
-	_ = shared.WriteJSON(w, http.StatusOK, authResponse)
-}
-
-func (h *authHandler) Logout(w http.ResponseWriter, r *http.Request) {
-	var token string
-
-	// 1. Coba baca dari request body jika ada
-	if r.Body != nil && r.ContentLength > 0 {
-		var request LogoutRequest
-		if err := json.UnmarshalRead(r.Body, &request); err == nil {
-			token = request.RefreshToken
-		}
-	}
-
-	// 2. Fallback baca dari httpOnly cookie jika tidak disertakan di body
-	if strings.TrimSpace(token) == "" {
-		if cookie, err := r.Cookie("refresh_token"); err == nil {
-			token = cookie.Value
-		}
-	}
-
-	// 3. Invalidate refresh token di Redis
-	if strings.TrimSpace(token) != "" {
-		if err := h.authService.Logout(r.Context(), token); err != nil {
-			h.logger.Error("failed to revoke refresh token during logout", "error", err)
-		}
-	}
-
-	// 4. Hapus cookie dari browser client
-	isProd := os.Getenv("APP_ENV") == "production"
-	shared.ClearAuthCookie(w, isProd)
-
-	_ = shared.WriteJSON(w, http.StatusOK, map[string]string{
-		"message": "logged out successfully",
-	})
-}
-
-func (h *authHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
-	var request ForgotPasswordRequest
-
-	if err := json.UnmarshalRead(r.Body, &request); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	if err := h.validator.StructCtx(r.Context(), request); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	if err := h.authService.ForgotPassword(r.Context(), request); err != nil {
-		h.logger.Error("failed to process forgot password", "error", err)
-		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-
-	_ = shared.WriteJSON(w, http.StatusOK, map[string]string{
-		"message": "Jika email terdaftar di sistem kami, instruksi reset kata sandi telah dikirimkan ke kotak masuk Anda.",
-	})
-}
-
-func (h *authHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
-	var request ResetPasswordRequest
-
-	// 1. Decode request body
-	if err := json.UnmarshalRead(r.Body, &request); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	// 2. Validasi input struct (token, new_password, confirm_new_password)
-	if err := h.validator.StructCtx(r.Context(), request); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	// 3. Panggil service ResetPassword
-	if err := h.authService.ResetPassword(r.Context(), request); err != nil {
-		if errors.Is(err, ErrInvalidOrExpiredToken) {
-			shared.WriteError(w, http.StatusBadRequest, "invalid or expired reset token")
-			return
-		}
-
-		h.logger.Error("failed to reset password", "error", err)
-		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-
-	// 4. Bersihkan cookie auth yang mungkin ada di peramban
-	isProd := os.Getenv("APP_ENV") == "production"
-	shared.ClearAuthCookie(w, isProd)
-
-	// 5. Kembalikan response 200 OK
-	_ = shared.WriteJSON(w, http.StatusOK, ResetPasswordResponse{
-		Message: "password has been reset successfully, please login with your new password",
-	})
-}
-
-func (h *authHandler) ResendVerificationEmail(w http.ResponseWriter, r *http.Request) {
-	var request ResendVerificationEmailRequest
-
-	if err := json.UnmarshalRead(r.Body, &request); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	if err := h.validator.StructCtx(r.Context(), request); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	if err := h.authService.ResendVerificationEmail(r.Context(), request); err != nil {
-		h.logger.Error("failed to resend verification email", "error", err)
-		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-
-	_ = shared.WriteJSON(w, http.StatusOK, ResendVerificationEmailResponse{
-		Message: "Jika email terdaftar dan belum diverifikasi, tautan verifikasi baru telah dikirimkan ke kotak masuk Anda.",
-	})
-}
-
-func (h *authHandler) GetProfile(w http.ResponseWriter, r *http.Request) {
-	// Ambil claims yang sudah di inject oleh RequireAuth middleware
-	claims := shared.GetUserClaims(r.Context())
-	if claims == nil {
-		shared.WriteError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-
-	// Panggil service dengan claims.UserID
-	user, err := h.authService.GetProfile(r.Context(), claims.UserID)
-	if err != nil {
-		if errors.Is(err, ErrUserNotFound) {
-			shared.WriteError(w, http.StatusNotFound, "user not found")
-			return
-		}
-
-		if errors.Is(err, ErrAccountInactive) {
-			shared.WriteError(w, http.StatusForbidden, "account is inactive or suspended")
-			return
-		}
-
-		h.logger.Error("failed to get user profile", "error", err)
-		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-
-	_ = shared.WriteJSON(w, http.StatusOK, user)
-}
-
-func (h *authHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
-	users, err := h.authService.ListUsers(r.Context())
-	if err != nil {
-		h.logger.Error("failed to list users", "error", err)
-		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-
-	_ = shared.WriteJSON(w, http.StatusOK, users)
-}
-
-func (h *authHandler) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
+func parsePagination(r *http.Request) (int32, int32) {
 	page := int32(1)
 	limit := int32(20)
 
@@ -364,11 +83,338 @@ func (h *authHandler) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
 			limit = int32(l)
 		}
 	}
+	return page, limit
+}
+
+// handleError maps known domain sentinel errors to safe HTTP status codes and NEVER leaks internal errors.
+func (h *authHandler) handleError(w http.ResponseWriter, action string, err error) {
+	switch {
+	case errors.Is(err, ErrEmailAlreadyExists):
+		shared.WriteError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrInvalidCredentials),
+		errors.Is(err, ErrInvalidMFAToken),
+		errors.Is(err, ErrInvalidMFACode),
+		errors.Is(err, ErrInvalidRecoveryCode):
+		shared.WriteError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, ErrAccountNotVerified),
+		errors.Is(err, ErrAccountInactive):
+		shared.WriteError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, ErrUserNotFound):
+		shared.WriteError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, ErrTooManyAttempts):
+		shared.WriteError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, ErrInvalidOrExpiredToken),
+		errors.Is(err, ErrMFAAlreadyEnabled),
+		errors.Is(err, ErrMFANotEnabled),
+		errors.Is(err, ErrMFASetupExpired),
+		errors.Is(err, ErrMFACodeOrRecoveryRequired),
+		errors.Is(err, ErrSamePassword),
+		errors.Is(err, ErrCannotModifySelf):
+		shared.WriteError(w, http.StatusBadRequest, err.Error())
+	default:
+		if h.logger != nil {
+			h.logger.Error(action, "error", err)
+		}
+		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
+	}
+}
+
+func (h *authHandler) Register(w http.ResponseWriter, r *http.Request) {
+	var request CreateUserRequest
+	if !decodeJSONBody(w, r, &request) {
+		return
+	}
+
+	if err := h.validator.StructCtx(r.Context(), request); err != nil {
+		shared.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	user, err := h.authService.Register(r.Context(), request)
+	if err != nil {
+		h.handleError(w, "failed to register user", err)
+		return
+	}
+
+	_ = shared.WriteJSON(w, http.StatusCreated, user)
+}
+
+func (h *authHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	if token == "" {
+		shared.WriteError(w, http.StatusBadRequest, "token is required")
+		return
+	}
+
+	if err := h.authService.VerifyEmail(r.Context(), token); err != nil {
+		h.handleError(w, "failed to verify email", err)
+		return
+	}
+
+	frontendURL := strings.TrimRight(h.cfg.FrontendURL, "/")
+	http.Redirect(w, r, fmt.Sprintf("%s/register?verified=true", frontendURL), http.StatusSeeOther)
+}
+
+func (h *authHandler) Login(w http.ResponseWriter, r *http.Request) {
+	var request LoginUserRequest
+	if !decodeJSONBody(w, r, &request) {
+		return
+	}
+
+	if err := h.validator.StructCtx(r.Context(), request); err != nil {
+		shared.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	authResponse, err := h.authService.Login(r.Context(), request)
+	if err != nil {
+		h.handleError(w, "failed to login", err)
+		return
+	}
+
+	// Only attach auth cookies when login completed without requiring an MFA step-up challenge
+	if !authResponse.MFARequired && authResponse.AccessToken != "" {
+		shared.SetAuthCookie(w, authResponse.AccessToken, authResponse.RefreshToken, h.cfg.IsProduction())
+	}
+
+	_ = shared.WriteJSON(w, http.StatusOK, authResponse)
+}
+
+func (h *authHandler) RefreshToken(w http.ResponseWriter, r *http.Request) {
+	var token string
+
+	if r.Body != nil && r.ContentLength != 0 {
+		var request RefreshTokenRequest
+		if err := json.UnmarshalRead(r.Body, &request); err == nil {
+			token = request.RefreshToken
+		} else {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				shared.WriteError(w, http.StatusRequestEntityTooLarge, "request body too large")
+				return
+			}
+		}
+	}
+
+	if strings.TrimSpace(token) == "" {
+		if cookie, err := r.Cookie(shared.RefreshTokenCookieName); err == nil {
+			token = cookie.Value
+		}
+	}
+
+	token = strings.TrimSpace(token)
+	if token == "" {
+		shared.WriteError(w, http.StatusBadRequest, "refresh token is required")
+		return
+	}
+
+	authResponse, err := h.authService.RefreshToken(r.Context(), token)
+	if err != nil {
+		if errors.Is(err, ErrInvalidOrExpiredToken) {
+			shared.ClearAuthCookie(w, h.cfg.IsProduction())
+			shared.WriteError(w, http.StatusUnauthorized, "invalid or expired refresh token")
+			return
+		}
+		h.handleError(w, "failed to refresh token", err)
+		return
+	}
+
+	shared.SetAuthCookie(w, authResponse.AccessToken, authResponse.RefreshToken, h.cfg.IsProduction())
+	_ = shared.WriteJSON(w, http.StatusOK, authResponse)
+}
+
+func (h *authHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	claims := shared.GetUserClaims(r.Context())
+	var token string
+
+	if r.Body != nil && r.ContentLength != 0 {
+		var request LogoutRequest
+		if err := json.UnmarshalRead(r.Body, &request); err == nil {
+			token = request.RefreshToken
+		}
+	}
+
+	if strings.TrimSpace(token) == "" {
+		if cookie, err := r.Cookie(shared.RefreshTokenCookieName); err == nil {
+			token = cookie.Value
+		}
+	}
+
+	if err := h.authService.Logout(r.Context(), claims, token); err != nil && h.logger != nil {
+		h.logger.Error("failed to revoke tokens during logout", "error", err)
+	}
+
+	shared.ClearAuthCookie(w, h.cfg.IsProduction())
+
+	_ = shared.WriteJSON(w, http.StatusOK, MessageResponse{
+		Message: "logged out successfully",
+	})
+}
+
+func (h *authHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
+	var request ForgotPasswordRequest
+	if !decodeJSONBody(w, r, &request) {
+		return
+	}
+
+	if err := h.validator.StructCtx(r.Context(), request); err != nil {
+		shared.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := h.authService.ForgotPassword(r.Context(), request); err != nil {
+		h.handleError(w, "failed to process forgot password", err)
+		return
+	}
+
+	_ = shared.WriteJSON(w, http.StatusOK, MessageResponse{
+		Message: "Jika email terdaftar di sistem kami, instruksi reset kata sandi telah dikirimkan ke kotak masuk Anda.",
+	})
+}
+
+func (h *authHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
+	var request ResetPasswordRequest
+	if !decodeJSONBody(w, r, &request) {
+		return
+	}
+
+	if err := h.validator.StructCtx(r.Context(), request); err != nil {
+		shared.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := h.authService.ResetPassword(r.Context(), request); err != nil {
+		if errors.Is(err, ErrInvalidOrExpiredToken) {
+			shared.WriteError(w, http.StatusBadRequest, "invalid or expired reset token")
+			return
+		}
+		h.handleError(w, "failed to reset password", err)
+		return
+	}
+
+	shared.ClearAuthCookie(w, h.cfg.IsProduction())
+
+	_ = shared.WriteJSON(w, http.StatusOK, ResetPasswordResponse{
+		Message: "password has been reset successfully, please login with your new password",
+	})
+}
+
+func (h *authHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
+	claims := shared.GetUserClaims(r.Context())
+	if claims == nil {
+		shared.WriteError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var request ChangePasswordRequest
+	if !decodeJSONBody(w, r, &request) {
+		return
+	}
+
+	if err := h.validator.StructCtx(r.Context(), request); err != nil {
+		shared.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := h.authService.ChangePassword(r.Context(), claims.UserID, request); err != nil {
+		h.handleError(w, "failed to change password", err)
+		return
+	}
+
+	shared.ClearAuthCookie(w, h.cfg.IsProduction())
+	_ = shared.WriteJSON(w, http.StatusOK, MessageResponse{
+		Message: "password changed successfully, please login again with your new password",
+	})
+}
+
+func (h *authHandler) ResendVerificationEmail(w http.ResponseWriter, r *http.Request) {
+	var request ResendVerificationEmailRequest
+	if !decodeJSONBody(w, r, &request) {
+		return
+	}
+
+	if err := h.validator.StructCtx(r.Context(), request); err != nil {
+		shared.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := h.authService.ResendVerificationEmail(r.Context(), request); err != nil {
+		h.handleError(w, "failed to resend verification email", err)
+		return
+	}
+
+	_ = shared.WriteJSON(w, http.StatusOK, ResendVerificationEmailResponse{
+		Message: "Jika email terdaftar dan belum diverifikasi, tautan verifikasi baru telah dikirimkan ke kotak masuk Anda.",
+	})
+}
+
+func (h *authHandler) GetProfile(w http.ResponseWriter, r *http.Request) {
+	claims := shared.GetUserClaims(r.Context())
+	if claims == nil {
+		shared.WriteError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	user, err := h.authService.GetProfile(r.Context(), claims.UserID)
+	if err != nil {
+		h.handleError(w, "failed to get user profile", err)
+		return
+	}
+
+	_ = shared.WriteJSON(w, http.StatusOK, user)
+}
+
+func (h *authHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
+	page, limit := parsePagination(r)
+
+	res, err := h.authService.ListUsers(r.Context(), page, limit)
+	if err != nil {
+		h.handleError(w, "failed to list users", err)
+		return
+	}
+
+	_ = shared.WriteJSON(w, http.StatusOK, res)
+}
+
+func (h *authHandler) UpdateUserStatus(w http.ResponseWriter, r *http.Request) {
+	claims := shared.GetUserClaims(r.Context())
+	if claims == nil {
+		shared.WriteError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	targetID, err := uuid.Parse(strings.TrimSpace(r.PathValue("id")))
+	if err != nil {
+		shared.WriteError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+
+	var request UpdateUserStatusRequest
+	if !decodeJSONBody(w, r, &request) {
+		return
+	}
+
+	if err := h.validator.StructCtx(r.Context(), request); err != nil {
+		shared.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := h.authService.UpdateUserStatus(r.Context(), claims.UserID, targetID, request.Status); err != nil {
+		h.handleError(w, "failed to update user status", err)
+		return
+	}
+
+	_ = shared.WriteJSON(w, http.StatusOK, MessageResponse{
+		Message: "user status updated successfully",
+	})
+}
+
+func (h *authHandler) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
+	page, limit := parsePagination(r)
 
 	res, err := h.authService.ListAuditLogs(r.Context(), page, limit)
 	if err != nil {
-		h.logger.Error("failed to list audit logs", "error", err)
-		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
+		h.handleError(w, "failed to list audit logs", err)
 		return
 	}
 
@@ -378,13 +424,14 @@ func (h *authHandler) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
 func (h *authHandler) GetCSRFToken(w http.ResponseWriter, r *http.Request) {
 	token, err := shared.GenerateCSRFToken()
 	if err != nil {
-		h.logger.Error("failed to generate csrf token", "error", err)
+		if h.logger != nil {
+			h.logger.Error("failed to generate csrf token", "error", err)
+		}
 		shared.WriteError(w, http.StatusInternalServerError, "failed to generate csrf token")
 		return
 	}
 
-	isProd := os.Getenv("APP_ENV") == "production"
-	shared.SetCSRFCookie(w, token, isProd)
+	shared.SetCSRFCookie(w, token, h.cfg.IsProduction())
 	_ = shared.WriteJSON(w, http.StatusOK, CSRFTokenResponse{CSRFToken: token})
 }
 
@@ -397,8 +444,7 @@ func (h *authHandler) GetPermissions(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.authService.GetUserPermissions(r.Context(), claims.Role)
 	if err != nil {
-		h.logger.Error("failed to get user permissions", "error", err)
-		shared.WriteError(w, http.StatusInternalServerError, "internal server error")
+		h.handleError(w, "failed to get user permissions", err)
 		return
 	}
 
@@ -414,8 +460,7 @@ func (h *authHandler) SetupMFA(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.authService.SetupMFA(r.Context(), claims.UserID)
 	if err != nil {
-		h.logger.Error("failed to setup MFA", "error", err)
-		shared.WriteError(w, http.StatusBadRequest, err.Error())
+		h.handleError(w, "failed to setup MFA", err)
 		return
 	}
 
@@ -430,8 +475,7 @@ func (h *authHandler) EnableMFA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req MFAEnableRequest
-	if err := json.UnmarshalRead(r.Body, &req); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 
@@ -441,8 +485,7 @@ func (h *authHandler) EnableMFA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.authService.EnableMFA(r.Context(), claims.UserID, req.Code); err != nil {
-		h.logger.Error("failed to enable MFA", "error", err)
-		shared.WriteError(w, http.StatusBadRequest, err.Error())
+		h.handleError(w, "failed to enable MFA", err)
 		return
 	}
 
@@ -459,8 +502,7 @@ func (h *authHandler) DisableMFA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req MFADisableRequest
-	if err := json.UnmarshalRead(r.Body, &req); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 
@@ -470,8 +512,7 @@ func (h *authHandler) DisableMFA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.authService.DisableMFA(r.Context(), claims.UserID, req.Code, req.Password); err != nil {
-		h.logger.Error("failed to disable MFA", "error", err)
-		shared.WriteError(w, http.StatusBadRequest, err.Error())
+		h.handleError(w, "failed to disable MFA", err)
 		return
 	}
 
@@ -482,8 +523,7 @@ func (h *authHandler) DisableMFA(w http.ResponseWriter, r *http.Request) {
 
 func (h *authHandler) VerifyMFA(w http.ResponseWriter, r *http.Request) {
 	var req MFAVerifyRequest
-	if err := json.UnmarshalRead(r.Body, &req); err != nil {
-		shared.WriteError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 
@@ -494,10 +534,11 @@ func (h *authHandler) VerifyMFA(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.authService.VerifyMFA(r.Context(), req)
 	if err != nil {
-		h.logger.Error("failed to verify MFA", "error", err)
-		shared.WriteError(w, http.StatusUnauthorized, err.Error())
+		h.handleError(w, "failed to verify MFA", err)
 		return
 	}
 
+	// Set httpOnly auth cookies upon successful MFA verification
+	shared.SetAuthCookie(w, res.AccessToken, res.RefreshToken, h.cfg.IsProduction())
 	_ = shared.WriteJSON(w, http.StatusOK, res)
 }

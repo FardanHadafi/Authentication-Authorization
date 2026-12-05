@@ -11,8 +11,10 @@ import (
 )
 
 type Querier interface {
+	ActivatePendingUser(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	CheckRoleHasPermission(ctx context.Context, arg CheckRoleHasPermissionParams) (bool, error)
 	CountAuditLogs(ctx context.Context) (int64, error)
+	CountUsers(ctx context.Context) (int64, error)
 	CreateAuditLog(ctx context.Context, arg CreateAuditLogParams) (AuditLog, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (CreateUserRow, error)
 	DisableUserMFA(ctx context.Context, id uuid.UUID) error
@@ -20,12 +22,13 @@ type Querier interface {
 	GetRolePermissions(ctx context.Context, roleID string) ([]string, error)
 	GetUserByEmail(ctx context.Context, lower string) (GetUserByEmailRow, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (GetUserByIDRow, error)
+	GetUserByIDForUpdate(ctx context.Context, id uuid.UUID) (GetUserByIDForUpdateRow, error)
 	GetUserTokenVersion(ctx context.Context, id uuid.UUID) (int32, error)
 	IncrementUserTokenVersion(ctx context.Context, id uuid.UUID) (int32, error)
 	ListAuditLogs(ctx context.Context, arg ListAuditLogsParams) ([]AuditLog, error)
 	ListPermissions(ctx context.Context) ([]Permission, error)
 	ListRoles(ctx context.Context) ([]Role, error)
-	ListUsers(ctx context.Context) ([]ListUsersRow, error)
+	ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUsersRow, error)
 	UpdateUserPassword(ctx context.Context, arg UpdateUserPasswordParams) error
 	UpdateUserRecoveryCodes(ctx context.Context, arg UpdateUserRecoveryCodesParams) error
 	UpdateUserStatus(ctx context.Context, arg UpdateUserStatusParams) error

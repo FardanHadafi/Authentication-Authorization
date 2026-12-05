@@ -326,6 +326,102 @@
 			</Card.Content>
 		</Card.Root>
 
+		<!-- Kartu Ubah Kata Sandi -->
+		<Card.Root>
+			<Card.Header>
+				<div class="flex items-center gap-2">
+					<KeyRound class="size-5 text-primary" />
+					<Card.Title class="text-lg">Ubah Kata Sandi</Card.Title>
+				</div>
+				<Card.Description>
+					Mengubah kata sandi akan menaikkan <code>token_version</code> dan mencabut seluruh sesi aktif di semua perangkat seketika.
+				</Card.Description>
+			</Card.Header>
+
+			<Card.Content>
+				{#if form?.passwordActionError}
+					<Alert.Root variant="destructive" class="mb-4">
+						<CircleAlert class="size-4" />
+						<Alert.Title>Gagal Mengubah Kata Sandi</Alert.Title>
+						<Alert.Description>{form.passwordActionError}</Alert.Description>
+					</Alert.Root>
+				{/if}
+
+				<form
+					action="?/changePassword"
+					method="POST"
+					class="space-y-4"
+					use:enhance={() => {
+						isSubmitting = true;
+						return async ({ update }) => {
+							await update();
+							isSubmitting = false;
+						};
+					}}
+					novalidate
+				>
+					<fieldset disabled={isSubmitting} class="space-y-3">
+						<div class="space-y-1">
+							<Label for="current_password">Kata Sandi Saat Ini</Label>
+							<Input
+								id="current_password"
+								name="current_password"
+								type="password"
+								autocomplete="current-password"
+								placeholder="••••••••"
+								required
+							/>
+							{#if form?.passwordErrors?.current_password}
+								<p role="alert" class="text-xs text-destructive">
+									{form.passwordErrors.current_password[0]}
+								</p>
+							{/if}
+						</div>
+
+						<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+							<div class="space-y-1">
+								<Label for="new_password">Kata Sandi Baru</Label>
+								<Input
+									id="new_password"
+									name="new_password"
+									type="password"
+									autocomplete="new-password"
+									placeholder="Minimal 8 karakter"
+									required
+								/>
+								{#if form?.passwordErrors?.new_password}
+									<p role="alert" class="text-xs text-destructive">
+										{form.passwordErrors.new_password[0]}
+									</p>
+								{/if}
+							</div>
+
+							<div class="space-y-1">
+								<Label for="confirm_new_password">Konfirmasi Kata Sandi Baru</Label>
+								<Input
+									id="confirm_new_password"
+									name="confirm_new_password"
+									type="password"
+									autocomplete="new-password"
+									placeholder="Ketik ulang kata sandi baru"
+									required
+								/>
+								{#if form?.passwordErrors?.confirm_new_password}
+									<p role="alert" class="text-xs text-destructive">
+										{form.passwordErrors.confirm_new_password[0]}
+									</p>
+								{/if}
+							</div>
+						</div>
+
+						<Button type="submit" size="sm" variant="outline" disabled={isSubmitting}>
+							{isSubmitting ? 'Menyimpan...' : 'Perbarui Kata Sandi'}
+						</Button>
+					</fieldset>
+				</form>
+			</Card.Content>
+		</Card.Root>
+
 		<!-- Kartu Granular PBAC (Permission-Based Access Control) -->
 		<Card.Root>
 			<Card.Header>

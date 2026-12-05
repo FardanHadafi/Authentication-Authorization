@@ -1,6 +1,8 @@
 <script lang="ts">
-	import type { PageData } from './$types';
+	import { enhance } from '$app/forms';
+	import type { ActionData, PageData } from './$types';
 	import * as Card from '#lib/components/ui/card/index.ts';
+	import * as Alert from '#lib/components/ui/alert/index.ts';
 	import { Button } from '#lib/components/ui/button/index.ts';
 	import Shield from '@lucide/svelte/icons/shield';
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
@@ -9,9 +11,15 @@
 	import CircleCheck from '@lucide/svelte/icons/circle-check';
 	import CircleAlert from '@lucide/svelte/icons/circle-alert';
 
-	let { data }: { data: PageData } = $props();
+	let { data, form }: { data: PageData; form: ActionData } = $props();
 
 	let activeTab = $state<'users' | 'audit'>('users');
+	$effect(() => {
+		activeTab = data.activeTab === 'audit' ? 'audit' : 'users';
+	});
+
+	const usersTotalPages = $derived(Math.max(1, Math.ceil((data.totalUsers ?? 0) / data.usersLimit)));
+	const logsTotalPages = $derived(Math.max(1, Math.ceil((data.totalAuditLogs ?? 0) / data.logsLimit)));
 </script>
 
 <svelte:head>
@@ -40,29 +48,43 @@
 			</Button>
 		</div>
 
+		{#if form?.adminSuccess}
+			<Alert.Root class="border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">
+				<CircleCheck class="size-4 text-emerald-600 dark:text-emerald-400" />
+				<Alert.Title>Berhasil</Alert.Title>
+				<Alert.Description>{form.adminSuccess}</Alert.Description>
+			</Alert.Root>
+		{/if}
+
+		{#if form?.adminError}
+			<Alert.Root variant="destructive">
+				<CircleAlert class="size-4" />
+				<Alert.Title>Gagal</Alert.Title>
+				<Alert.Description>{form.adminError}</Alert.Description>
+			</Alert.Root>
+		{/if}
+
 		<!-- Tab Navigation Buttons -->
-		<div class="flex border-b border-border gap-2">
-			<button
-				type="button"
+		<div class="flex gap-2 border-b border-border">
+			<a
+				href={`?tab=users&usersPage=${data.usersPage}&logsPage=${data.logsPage}`}
 				class="inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-semibold transition-colors {activeTab === 'users'
 					? 'border-primary text-primary'
 					: 'border-transparent text-muted-foreground hover:text-foreground'}"
-				onclick={() => (activeTab = 'users')}
 			>
 				<Users class="size-4" />
-				Daftar Pengguna ({data.users?.length ?? 0})
-			</button>
+				Daftar Pengguna ({data.totalUsers ?? 0})
+			</a>
 
-			<button
-				type="button"
+			<a
+				href={`?tab=audit&usersPage=${data.usersPage}&logsPage=${data.logsPage}`}
 				class="inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-semibold transition-colors {activeTab === 'audit'
 					? 'border-primary text-primary'
 					: 'border-transparent text-muted-foreground hover:text-foreground'}"
-				onclick={() => (activeTab = 'audit')}
 			>
 				<FileText class="size-4" />
 				Security Audit Trail (SOC 2 / GDPR) ({data.totalAuditLogs ?? 0})
-			</button>
+			</a>
 		</div>
 
 		{#if activeTab === 'users'}
@@ -75,12 +97,12 @@
 							<Card.Title class="text-lg">Pengguna Terdaftar</Card.Title>
 						</div>
 						<span class="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-							Total: {data.users?.length ?? 0}
+							Total: {data.totalUsers ?? 0} &bull; Hal. {data.usersPage} / {usersTotalPages}
 						</span>
 					</div>
 				</Card.Header>
 
-				<Card.Content>
+				<Card.Content class="space-y-4">
 					<div class="relative overflow-x-auto rounded-lg border">
 						<table class="w-full text-left text-sm">
 							<thead class="bg-muted/50 text-xs uppercase text-muted-foreground">
@@ -91,28 +113,29 @@
 									<th scope="col" class="px-4 py-3">Token Version</th>
 									<th scope="col" class="px-4 py-3">Status</th>
 									<th scope="col" class="px-4 py-3">Terdaftar Sejak</th>
+									<th scope="col" class="px-4 py-3 text-right">Aksi</th>
 								</tr>
 							</thead>
 							<tbody class="divide-y divide-border">
 								{#if data.users && data.users.length > 0}
 									{#each data.users as user (user.id)}
-										<tr class="hover:bg-muted/30 transition-colors">
+										<tr class="transition-colors hover:bg-muted/30">
 											<td class="px-4 py-3">
 												<div class="font-medium text-foreground">{user.full_name || 'Tanpa Nama'}</div>
-												<div class="text-xs text-muted-foreground font-mono">{user.email}</div>
+												<div class="font-mono text-xs text-muted-foreground">{user.email}</div>
 											</td>
 											<td class="px-4 py-3">
 												<span
 													class="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold capitalize {user.role === 'admin'
-														? 'bg-destructive/15 text-destructive border border-destructive/20'
-														: 'bg-primary/10 text-primary border border-primary/20'}"
+														? 'border border-destructive/20 bg-destructive/15 text-destructive'
+														: 'border border-primary/20 bg-primary/10 text-primary'}"
 												>
 													{user.role}
 												</span>
 											</td>
 											<td class="px-4 py-3">
 												{#if user.mfa_enabled}
-													<span class="inline-flex items-center rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+													<span class="inline-flex items-center rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
 														Aktif
 													</span>
 												{:else}
@@ -127,10 +150,10 @@
 											<td class="px-4 py-3">
 												<span
 													class="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium capitalize {user.status === 'active'
-														? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
+														? 'border border-emerald-500/20 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
 														: user.status === 'pending'
-															? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20'
-															: 'bg-muted text-muted-foreground border border-border'}"
+															? 'border border-amber-500/20 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+															: 'border border-destructive/20 bg-destructive/10 text-destructive'}"
 												>
 													{user.status}
 												</span>
@@ -142,17 +165,63 @@
 													year: 'numeric'
 												})}
 											</td>
+											<td class="px-4 py-3 text-right">
+												{#if user.id !== data.user.id && (user.status === 'active' || user.status === 'suspended')}
+													<form action="?/updateStatus" method="POST" use:enhance class="inline">
+														<input type="hidden" name="user_id" value={user.id} />
+														<input
+															type="hidden"
+															name="status"
+															value={user.status === 'active' ? 'suspended' : 'active'}
+														/>
+														<Button
+															type="submit"
+															size="sm"
+															variant={user.status === 'active' ? 'destructive' : 'outline'}
+															class="h-7 text-xs"
+														>
+															{user.status === 'active' ? 'Suspend' : 'Aktifkan'}
+														</Button>
+													</form>
+												{:else}
+													<span class="text-xs text-muted-foreground">-</span>
+												{/if}
+											</td>
 										</tr>
 									{/each}
 								{:else}
 									<tr>
-										<td colspan="6" class="p-6 text-center text-sm text-muted-foreground">
+										<td colspan="7" class="p-6 text-center text-sm text-muted-foreground">
 											Belum ada data pengguna yang terdaftar.
 										</td>
 									</tr>
 								{/if}
 							</tbody>
 						</table>
+					</div>
+
+					<div class="flex items-center justify-between pt-2">
+						<Button
+							href={`?tab=users&usersPage=${Math.max(1, data.usersPage - 1)}&logsPage=${data.logsPage}`}
+							variant="outline"
+							size="sm"
+							aria-disabled={data.usersPage <= 1}
+							class={data.usersPage <= 1 ? 'pointer-events-none opacity-50' : ''}
+						>
+							&larr; Sebelumnya
+						</Button>
+						<span class="text-xs text-muted-foreground">
+							Halaman {data.usersPage} dari {usersTotalPages}
+						</span>
+						<Button
+							href={`?tab=users&usersPage=${Math.min(usersTotalPages, data.usersPage + 1)}&logsPage=${data.logsPage}`}
+							variant="outline"
+							size="sm"
+							aria-disabled={data.usersPage >= usersTotalPages}
+							class={data.usersPage >= usersTotalPages ? 'pointer-events-none opacity-50' : ''}
+						>
+							Berikutnya &rarr;
+						</Button>
 					</div>
 				</Card.Content>
 			</Card.Root>
@@ -164,19 +233,19 @@
 						<div class="flex items-center gap-2">
 							<FileText class="size-5 text-muted-foreground" />
 							<div>
-								<Card.Title class="text-lg">Catatan Audit Keamanan (Tamper-Evident Security Log)</Card.Title>
+								<Card.Title class="text-lg">Catatan Audit Keamanan (Immutable Security Log)</Card.Title>
 								<Card.Description class="text-xs">
-									Catatan peristiwa mutasi keamanan permanen di database yang diproses secara asinkron tanpa membebani latency.
+									Catatan peristiwa mutasi keamanan permanen di database yang dilindungi trigger append-only.
 								</Card.Description>
 							</div>
 						</div>
 						<span class="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-							Total Log: {data.totalAuditLogs ?? 0}
+							Total Log: {data.totalAuditLogs ?? 0} &bull; Hal. {data.logsPage} / {logsTotalPages}
 						</span>
 					</div>
 				</Card.Header>
 
-				<Card.Content>
+				<Card.Content class="space-y-4">
 					<div class="relative overflow-x-auto rounded-lg border">
 						<table class="w-full text-left text-sm">
 							<thead class="bg-muted/50 text-xs uppercase text-muted-foreground">
@@ -192,8 +261,8 @@
 							<tbody class="divide-y divide-border">
 								{#if data.auditLogs && data.auditLogs.length > 0}
 									{#each data.auditLogs as log (log.id)}
-										<tr class="hover:bg-muted/30 transition-colors">
-											<td class="px-3 py-2.5 text-xs text-muted-foreground whitespace-nowrap">
+										<tr class="transition-colors hover:bg-muted/30">
+											<td class="whitespace-nowrap px-3 py-2.5 text-xs text-muted-foreground">
 												{new Date(log.created_at).toLocaleString('id-ID', {
 													day: '2-digit',
 													month: 'short',
@@ -203,15 +272,17 @@
 												})}
 											</td>
 											<td class="px-3 py-2.5">
-												<div class="font-medium text-xs text-foreground truncate max-w-44">{log.actor_email || 'Sistem / Anonim'}</div>
+												<div class="max-w-44 truncate text-xs font-medium text-foreground">
+													{log.actor_email || 'Sistem / Anonim'}
+												</div>
 												{#if log.actor_role}
-													<span class="text-[10px] text-muted-foreground uppercase">{log.actor_role}</span>
+													<span class="text-[10px] uppercase text-muted-foreground">{log.actor_role}</span>
 												{/if}
 											</td>
 											<td class="px-3 py-2.5 font-mono text-xs font-semibold text-foreground">
 												{log.action}
 											</td>
-											<td class="px-3 py-2.5 text-xs text-muted-foreground capitalize">
+											<td class="px-3 py-2.5 text-xs capitalize text-muted-foreground">
 												{log.resource_type}
 											</td>
 											<td class="px-3 py-2.5 font-mono text-xs text-muted-foreground">
@@ -219,12 +290,12 @@
 											</td>
 											<td class="px-3 py-2.5">
 												{#if log.status === 'success'}
-													<span class="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+													<span class="inline-flex items-center gap-1 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
 														<CircleCheck class="size-3" />
 														Success
 													</span>
 												{:else}
-													<span class="inline-flex items-center gap-1 rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-semibold text-destructive border border-destructive/20">
+													<span class="inline-flex items-center gap-1 rounded-full border border-destructive/20 bg-destructive/10 px-2 py-0.5 text-[11px] font-semibold text-destructive">
 														<CircleAlert class="size-3" />
 														Failed
 													</span>
@@ -241,6 +312,30 @@
 								{/if}
 							</tbody>
 						</table>
+					</div>
+
+					<div class="flex items-center justify-between pt-2">
+						<Button
+							href={`?tab=audit&usersPage=${data.usersPage}&logsPage=${Math.max(1, data.logsPage - 1)}`}
+							variant="outline"
+							size="sm"
+							aria-disabled={data.logsPage <= 1}
+							class={data.logsPage <= 1 ? 'pointer-events-none opacity-50' : ''}
+						>
+							&larr; Sebelumnya
+						</Button>
+						<span class="text-xs text-muted-foreground">
+							Halaman {data.logsPage} dari {logsTotalPages}
+						</span>
+						<Button
+							href={`?tab=audit&usersPage=${data.usersPage}&logsPage=${Math.min(logsTotalPages, data.logsPage + 1)}`}
+							variant="outline"
+							size="sm"
+							aria-disabled={data.logsPage >= logsTotalPages}
+							class={data.logsPage >= logsTotalPages ? 'pointer-events-none opacity-50' : ''}
+						>
+							Berikutnya &rarr;
+						</Button>
 					</div>
 				</Card.Content>
 			</Card.Root>

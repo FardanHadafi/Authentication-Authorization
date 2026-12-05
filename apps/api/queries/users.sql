@@ -8,7 +8,10 @@ INSERT INTO users (
 ) RETURNING id, full_name, email, password_hash, role, status, token_version, mfa_enabled, created_at, updated_at;
 
 -- name: GetUserByEmail :one
-SELECT id, full_name, email, password_hash, role, status, token_version, mfa_enabled, mfa_secret, mfa_recovery_codes, created_at, updated_at FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1;
+SELECT id, full_name, email, password_hash, role, status, token_version, mfa_enabled, mfa_secret, mfa_recovery_codes, created_at, updated_at
+FROM users
+WHERE LOWER(email) = LOWER($1)
+LIMIT 1;
 
 -- name: UpdateUserStatus :exec
 UPDATE users
@@ -16,10 +19,25 @@ SET status = $2,
     updated_at = NOW()
 WHERE id = $1;
 
+-- name: ActivatePendingUser :one
+UPDATE users
+SET status = 'active',
+    updated_at = NOW()
+WHERE id = $1 AND status = 'pending'
+RETURNING id;
+
 -- name: GetUserByID :one
 SELECT id, full_name, email, password_hash, role, status, token_version, mfa_enabled, mfa_secret, mfa_recovery_codes, created_at, updated_at
 FROM users
-WHERE id = $1 LIMIT 1;
+WHERE id = $1
+LIMIT 1;
+
+-- name: GetUserByIDForUpdate :one
+SELECT id, full_name, email, password_hash, role, status, token_version, mfa_enabled, mfa_secret, mfa_recovery_codes, created_at, updated_at
+FROM users
+WHERE id = $1
+LIMIT 1
+FOR UPDATE;
 
 -- name: UpdateUserPassword :exec
 UPDATE users
@@ -40,7 +58,11 @@ SELECT token_version FROM users WHERE id = $1 LIMIT 1;
 -- name: ListUsers :many
 SELECT id, full_name, email, role, status, token_version, mfa_enabled, created_at, updated_at
 FROM users
-ORDER BY created_at DESC LIMIT 10;
+ORDER BY created_at DESC
+LIMIT $1 OFFSET $2;
+
+-- name: CountUsers :one
+SELECT COUNT(*) FROM users;
 
 -- name: EnableUserMFA :exec
 UPDATE users

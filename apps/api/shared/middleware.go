@@ -48,15 +48,12 @@ func GetUserClaims(ctx context.Context) *JWTClaims {
 // Menginjeksi / meneruskan X-Request-ID serta ClientInfo ke context
 func RequestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Ambil dari header request jika ada
+		// Ambil dari header request jika ada (dibatasi panjangnya untuk keamanan)
 		requestID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
-
-		// Jika kosong buat UUID baru
-		if requestID == "" {
+		if requestID == "" || len(requestID) > 128 {
 			requestID = uuid.NewV7().String()
 		}
 
-		// Set ke header response agar client menerima ID yang sama
 		w.Header().Set("X-Request-ID", requestID)
 
 		clientInfo := ClientInfo{
@@ -64,11 +61,9 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 			UserAgent: r.UserAgent(),
 		}
 
-		// Masukan ke context
 		ctx := context.WithValue(r.Context(), RequestIDKey, requestID)
 		ctx = context.WithValue(ctx, ClientInfoKey, clientInfo)
 
-		// Teruskan request dengan context baru
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -76,33 +71,29 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 func RecoveryMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			wrapped := newResponseWriter(w)
 			defer func() {
 				if rec := recover(); rec != nil {
-					// Ambil request ID dari context
 					reqID := GetRequestID(r.Context())
-
-					// Ambil stack trace lengkap
 					stack := string(debug.Stack())
 
-					// Catat ke server log dengan level ERROR terstruktur
 					logger.Error("panic recovered during request processing",
 						"request_id", reqID,
 						"method", r.Method,
 						"path", r.URL.Path,
-						"client_ip", r.RemoteAddr,
+						"client_ip", GetClientIP(r),
 						"panic", rec,
 						"stack_trace", stack,
 					)
 
-					// Minta client / proxy menutup koneksi ini
-					w.Header().Set("Connection", "close")
-
-					// Kembalikan format JSON 500 yang aman ke client
-					WriteError(w, http.StatusInternalServerError, "internal server error")
+					if !wrapped.wroteHeader {
+						wrapped.Header().Set("Connection", "close")
+						WriteError(wrapped, http.StatusInternalServerError, "internal server error")
+					}
 				}
 			}()
 
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(wrapped, r)
 		})
 	}
 }
@@ -119,7 +110,6 @@ func newResponseWriter(w http.ResponseWriter) *responseWriter {
 		return rw
 	}
 
-	// Default status code di Go adalah 200 OK jika handler tidak memanggil WriteHeader secara eksplisit
 	return &responseWriter{
 		ResponseWriter: w,
 		statusCode:     http.StatusOK,
@@ -153,40 +143,24 @@ func (rw *responseWriter) Unwrap() http.ResponseWriter {
 func LoggingMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Abaikan logging untuk endpoint /metrics agar tidak membanjiri log
-			if r.URL.Path == "/metrics" {
+			// Abaikan noise logging untuk endpoint internal scrape & liveness/readiness
+			if r.URL.Path == "/metrics" || r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 				next.ServeHTTP(w, r)
 				return
 			}
 
 			start := time.Now()
-
-			// Ambil request ID dari context
 			reqID := GetRequestID(r.Context())
+			clientIP := GetClientIP(r)
 
-			// Ambil IP Client (cek proxy header jika ada)
-			clientIP := r.Header.Get("X-Forwarded-For")
-			if clientIP == "" {
-				clientIP = r.RemoteAddr
-			} else {
-				first, _, _ := strings.Cut(clientIP, ",")
-				clientIP = strings.TrimSpace(first)
-			}
-
-			// Bungkus response writer untuk menyadap status code & ukuran response
 			wrapped := newResponseWriter(w)
-
-			// Teruskan ke handler berikutnya
 			next.ServeHTTP(wrapped, r)
 
-			// Hitung durasi request
 			duration := time.Since(start)
 
-			// Ambil trace_id dan span_id dari OpenTelemetry jika tersedia
 			traceID, _ := r.Context().Value(TraceIDKey).(string)
 			spanID, _ := r.Context().Value(SpanIDKey).(string)
 
-			// Tentukan log level secara dinamis sesuai HTTP status
 			msg := "http request completed"
 			attrs := []any{
 				"request_id", reqID,
@@ -228,7 +202,8 @@ func Chain(h http.Handler, middlewares ...Middleware) http.Handler {
 	return h
 }
 
-// RequireAuth memvalidasi JWT Access Token dari header Authorization: Bearer <token> serta memeriksa revocation status
+// RequireAuth memvalidasi JWT Access Token dari header Authorization: Bearer <token>
+// (dengan fallback ke httpOnly cookie access_token) serta memeriksa revocation status secara fail-closed.
 func RequireAuth(tokenManager TokenManager, revocationCheckers ...TokenRevocationChecker) Middleware {
 	var revocationChecker TokenRevocationChecker
 	if len(revocationCheckers) > 0 {
@@ -237,29 +212,39 @@ func RequireAuth(tokenManager TokenManager, revocationCheckers ...TokenRevocatio
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var tokenString string
+
 			authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-			if authHeader == "" {
+			if authHeader != "" {
+				scheme, token, found := strings.Cut(authHeader, " ")
+				if !found || !strings.EqualFold(scheme, "Bearer") {
+					WriteError(w, http.StatusUnauthorized, "invalid authorization format, expected 'Bearer <token>'")
+					return
+				}
+				tokenString = strings.TrimSpace(token)
+			} else if cookie, err := r.Cookie(AccessTokenCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
+				tokenString = strings.TrimSpace(cookie.Value)
+			}
+
+			if tokenString == "" {
 				WriteError(w, http.StatusUnauthorized, "authorization header is required")
 				return
 			}
 
-			scheme, tokenString, found := strings.Cut(authHeader, " ")
-			if !found || !strings.EqualFold(scheme, "Bearer") {
-				WriteError(w, http.StatusUnauthorized, "invalid authorization format, expected 'Bearer <token>'")
-				return
-			}
-
-			tokenString = strings.TrimSpace(tokenString)
 			claims, err := tokenManager.ValidateAccessToken(tokenString)
 			if err != nil {
 				WriteError(w, http.StatusUnauthorized, "invalid or expired access token")
 				return
 			}
 
-			// Cek apakah token telah dicabut (Revocation Check via Redis / Token Version)
+			// Cek apakah token telah dicabut (Revocation Check via Redis + PostgreSQL fallback, fail-closed)
 			if revocationChecker != nil {
 				revoked, err := revocationChecker.IsTokenRevoked(r.Context(), claims.UserID, claims.TokenVersion, claims.ID)
-				if err == nil && revoked {
+				if err != nil {
+					WriteError(w, http.StatusServiceUnavailable, "authentication verification temporarily unavailable")
+					return
+				}
+				if revoked {
 					WriteError(w, http.StatusUnauthorized, "access token has been revoked")
 					return
 				}

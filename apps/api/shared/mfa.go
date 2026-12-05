@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -19,10 +20,15 @@ const (
 	TOTPIssuer = "AuthAPI"
 )
 
-// GenerateTOTPSecret membuat secret key TOTP baru yang kompatibel dengan Google Authenticator
-func GenerateTOTPSecret(accountName string) (*otp.Key, error) {
+// GenerateTOTPSecret creates a new RFC 6238 TOTP secret compatible with Google Authenticator.
+func GenerateTOTPSecret(accountName string, issuers ...string) (*otp.Key, error) {
+	issuer := TOTPIssuer
+	if len(issuers) > 0 && strings.TrimSpace(issuers[0]) != "" {
+		issuer = strings.TrimSpace(issuers[0])
+	}
+
 	return totp.Generate(totp.GenerateOpts{
-		Issuer:      TOTPIssuer,
+		Issuer:      issuer,
 		AccountName: accountName,
 		Period:      30,
 		SecretSize:  20,
@@ -74,12 +80,12 @@ func GenerateRecoveryCodes(count int) (plainCodes []string, hashedCodes []string
 		count = 8
 	}
 
-	const charset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" // Tanpa karakter ambigu (0/O, 1/I)
+	const charset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" // 32 chars (power of 2 -> zero modulo bias)
 	plainCodes = make([]string, count)
 	hashedCodes = make([]string, count)
 
-	bytes := make([]byte, count*8)
-	if _, err := rand.Read(bytes); err != nil {
+	randBytes := make([]byte, count*8)
+	if _, err := rand.Read(randBytes); err != nil {
 		return nil, nil, fmt.Errorf("failed to generate random bytes for recovery codes: %w", err)
 	}
 
@@ -87,8 +93,8 @@ func GenerateRecoveryCodes(count int) (plainCodes []string, hashedCodes []string
 		part1 := make([]byte, 4)
 		part2 := make([]byte, 4)
 		for j := 0; j < 4; j++ {
-			part1[j] = charset[bytes[i*8+j]%byte(len(charset))]
-			part2[j] = charset[bytes[i*8+4+j]%byte(len(charset))]
+			part1[j] = charset[randBytes[i*8+j]%byte(len(charset))]
+			part2[j] = charset[randBytes[i*8+4+j]%byte(len(charset))]
 		}
 		plain := fmt.Sprintf("%s-%s", string(part1), string(part2))
 		plainCodes[i] = plain
@@ -98,15 +104,21 @@ func GenerateRecoveryCodes(count int) (plainCodes []string, hashedCodes []string
 	return plainCodes, hashedCodes, nil
 }
 
-// ValidateAndConsumeRecoveryCode memeriksa apakah kode valid dan mengembalikannya dengan kode terpakai yang dihapus
+// ValidateAndConsumeRecoveryCode checks the recovery code using constant-time hash comparisons
+// across all stored hashes and returns the remaining unused hashes.
 func ValidateAndConsumeRecoveryCode(code string, storedHashedCodes []string) (bool, []string) {
-	targetHash := HashRecoveryCode(code)
-	idx := slices.Index(storedHashedCodes, targetHash)
-	if idx == -1 {
+	targetHash := []byte(HashRecoveryCode(code))
+	matchedIdx := -1
+	for i, stored := range storedHashedCodes {
+		if subtle.ConstantTimeCompare([]byte(stored), targetHash) == 1 {
+			matchedIdx = i
+		}
+	}
+
+	if matchedIdx == -1 {
 		return false, storedHashedCodes
 	}
 
-	// Hapus kode yang sudah terpakai
-	remaining := slices.Delete(slices.Clone(storedHashedCodes), idx, idx+1)
+	remaining := slices.Delete(slices.Clone(storedHashedCodes), matchedIdx, matchedIdx+1)
 	return true, remaining
 }
