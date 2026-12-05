@@ -1,101 +1,85 @@
+import { dev } from '$app/env';
 import type { Handle } from '@sveltejs/kit/hooks';
+import {
+	buildBackendHeaders,
+	clearAuthCookies,
+	getApiUrl,
+	setAuthCookies
+} from '#lib/server/api.ts';
 
-const API_URL = import.meta.env.VITE_API_URL!;
-
-/**
- * Decode payload JWT tanpa memverifikasi signature (signature diverifikasi oleh backend Go)
- */
-function parseJwtPayload(token: string): { user_id?: string; sub?: string; email?: string; role?: string; exp?: number } | null {
-	try {
-		const parts = token.split('.');
-		if (parts.length !== 3) return null;
-		const base64Url = parts[1];
-		const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-		const jsonPayload = decodeURIComponent(
-			atob(base64)
-				.split('')
-				.map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
-				.join('')
-		);
-		return JSON.parse(jsonPayload);
-	} catch {
-		return null;
+function applySecurityHeaders(response: Response): Response {
+	const headers = new Headers(response.headers);
+	headers.set('X-Content-Type-Options', 'nosniff');
+	headers.set('X-Frame-Options', 'DENY');
+	headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+	headers.set('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+	if (!dev) {
+		headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
 	}
+	return new Response(response.body, {
+		status: response.status,
+		statusText: response.statusText,
+		headers
+	});
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
-	const accessToken = event.cookies.get('access_token');
+	const apiUrl = getApiUrl();
+	let accessToken = event.cookies.get('access_token');
 	const refreshToken = event.cookies.get('refresh_token');
 
-	let user = null;
+	let user: App.Locals['user'] = null;
 
+	// 1. Always verify access token with backend Go API (validates signature, expiry, revocation, and account status)
 	if (accessToken) {
-		const payload = parseJwtPayload(accessToken);
-		const isExpired = payload?.exp ? payload.exp * 1000 <= Date.now() : true;
+		try {
+			const profileRes = await event.fetch(`${apiUrl}/auth/me`, {
+				method: 'GET',
+				headers: buildBackendHeaders(event, {
+					Authorization: `Bearer ${accessToken}`
+				})
+			});
 
-		if (payload && !isExpired) {
-			user = {
-				id: (payload.user_id || payload.sub) as string,
-				email: payload.email as string,
-				role: (payload.role || 'member') as string
-			};
+			if (profileRes.ok) {
+				user = await profileRes.json();
+			} else if (profileRes.status === 401 || profileRes.status === 403) {
+				accessToken = undefined;
+			}
+		} catch {
+			// Backend temporarily unreachable: keep user null (fail-closed, never trust unverified cookies)
+			user = null;
 		}
 	}
 
-	// Silent Refresh: Jika access token expired/hilang tapi refresh token masih ada
+	// 2. Silent Refresh: if access token is missing/expired/revoked and a refresh token exists, rotate tokens
 	if (!user && refreshToken) {
 		try {
-			const res = await event.fetch(`${API_URL}/auth/refresh`, {
+			const res = await event.fetch(`${apiUrl}/auth/refresh`, {
 				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
+				headers: buildBackendHeaders(event, {
+					'Content-Type': 'application/json'
+				}),
 				body: JSON.stringify({ refresh_token: refreshToken })
 			});
 
 			if (res.ok) {
 				const data = await res.json();
-				const isProduction = import.meta.env.PROD;
-
-				if (data.access_token) {
-					event.cookies.set('access_token', data.access_token, {
-						path: '/',
-						httpOnly: true,
-						secure: isProduction,
-						sameSite: 'lax',
-						maxAge: 15 * 60
-					});
-
-					const newPayload = parseJwtPayload(data.access_token);
-					if (newPayload) {
-						user = {
-							id: (newPayload.user_id || newPayload.sub) as string,
-							email: newPayload.email as string,
-							role: (newPayload.role || 'member') as string
-						};
-					}
-				}
-
-				if (data.refresh_token) {
-					event.cookies.set('refresh_token', data.refresh_token, {
-						path: '/',
-						httpOnly: true,
-						secure: isProduction,
-						sameSite: 'lax',
-						maxAge: 7 * 24 * 60 * 60
-					});
+				setAuthCookies(event.cookies, data.access_token, data.refresh_token);
+				if (data.user) {
+					user = data.user;
 				}
 			} else {
-				// Refresh token sudah tidak valid / expired: hapus cookie
-				event.cookies.delete('access_token', { path: '/' });
-				event.cookies.delete('refresh_token', { path: '/' });
+				clearAuthCookies(event.cookies);
 			}
 		} catch {
-			// Backend down atau network error: biarkan user null
 			user = null;
 		}
+	} else if (!user && event.cookies.get('access_token') && !refreshToken) {
+		clearAuthCookies(event.cookies);
 	}
 
-	// Pasang user ke event.locals
 	event.locals.user = user;
 
-	return resolve(event);
+	const response = await resolve(event);
+	return applySecurityHeaders(response);
 };

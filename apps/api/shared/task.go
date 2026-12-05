@@ -46,9 +46,10 @@ func NewVerificationEmailTask(toEmail, fullName, verificationLink string) (*asyn
 
 	return asynq.NewTask(
 		TypeSendVerificationEmail,
-		payload, asynq.MaxRetry(3), // Retry otomatis coba hingga 3 kali
-		asynq.Timeout(10*time.Second), // Timeout maksimal 10 detik per percobaan
-		asynq.Retention(24*time.Hour), // DLQ jika gagal 3x simpan ke DLQ archived selama 24 jam
+		payload,
+		asynq.MaxRetry(3),
+		asynq.Timeout(10*time.Second),
+		asynq.Retention(24*time.Hour),
 	), nil
 }
 
@@ -64,7 +65,8 @@ func NewResetPasswordEmailTask(toEmail, fullName, resetLink string) (*asynq.Task
 
 	return asynq.NewTask(
 		TypeSendResetPasswordEmail,
-		payload, asynq.MaxRetry(3),
+		payload,
+		asynq.MaxRetry(3),
 		asynq.Timeout(10*time.Second),
 		asynq.Retention(24*time.Hour),
 	), nil
@@ -85,6 +87,6 @@ func NewResendVerificationEmailTask(toEmail, fullName, verificationLink string) 
 		payload,
 		asynq.MaxRetry(3),
 		asynq.Timeout(10*time.Second),
-		asynq.Retention(24*time.Minute),
+		asynq.Retention(24*time.Hour),
 	), nil
 }

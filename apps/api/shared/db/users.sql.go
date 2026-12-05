@@ -13,6 +13,32 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const activatePendingUser = `-- name: ActivatePendingUser :one
+UPDATE users
+SET status = 'active',
+    updated_at = NOW()
+WHERE id = $1 AND status = 'pending'
+RETURNING id
+`
+
+func (q *Queries) ActivatePendingUser(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, activatePendingUser, id)
+	var id_2 uuid.UUID
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
+const countUsers = `-- name: CountUsers :one
+SELECT COUNT(*) FROM users
+`
+
+func (q *Queries) CountUsers(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countUsers)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createUser = `-- name: CreateUser :one
 INSERT INTO users (
     full_name,
@@ -95,7 +121,10 @@ func (q *Queries) EnableUserMFA(ctx context.Context, arg EnableUserMFAParams) er
 }
 
 const getUserByEmail = `-- name: GetUserByEmail :one
-SELECT id, full_name, email, password_hash, role, status, token_version, mfa_enabled, mfa_secret, mfa_recovery_codes, created_at, updated_at FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1
+SELECT id, full_name, email, password_hash, role, status, token_version, mfa_enabled, mfa_secret, mfa_recovery_codes, created_at, updated_at
+FROM users
+WHERE LOWER(email) = LOWER($1)
+LIMIT 1
 `
 
 type GetUserByEmailRow struct {
@@ -136,7 +165,8 @@ func (q *Queries) GetUserByEmail(ctx context.Context, lower string) (GetUserByEm
 const getUserByID = `-- name: GetUserByID :one
 SELECT id, full_name, email, password_hash, role, status, token_version, mfa_enabled, mfa_secret, mfa_recovery_codes, created_at, updated_at
 FROM users
-WHERE id = $1 LIMIT 1
+WHERE id = $1
+LIMIT 1
 `
 
 type GetUserByIDRow struct {
@@ -157,6 +187,49 @@ type GetUserByIDRow struct {
 func (q *Queries) GetUserByID(ctx context.Context, id uuid.UUID) (GetUserByIDRow, error) {
 	row := q.db.QueryRow(ctx, getUserByID, id)
 	var i GetUserByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.FullName,
+		&i.Email,
+		&i.PasswordHash,
+		&i.Role,
+		&i.Status,
+		&i.TokenVersion,
+		&i.MfaEnabled,
+		&i.MfaSecret,
+		&i.MfaRecoveryCodes,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getUserByIDForUpdate = `-- name: GetUserByIDForUpdate :one
+SELECT id, full_name, email, password_hash, role, status, token_version, mfa_enabled, mfa_secret, mfa_recovery_codes, created_at, updated_at
+FROM users
+WHERE id = $1
+LIMIT 1
+FOR UPDATE
+`
+
+type GetUserByIDForUpdateRow struct {
+	ID               uuid.UUID   `json:"id"`
+	FullName         string      `json:"full_name"`
+	Email            string      `json:"email"`
+	PasswordHash     string      `json:"password_hash"`
+	Role             string      `json:"role"`
+	Status           string      `json:"status"`
+	TokenVersion     int32       `json:"token_version"`
+	MfaEnabled       bool        `json:"mfa_enabled"`
+	MfaSecret        pgtype.Text `json:"mfa_secret"`
+	MfaRecoveryCodes []string    `json:"mfa_recovery_codes"`
+	CreatedAt        time.Time   `json:"created_at"`
+	UpdatedAt        time.Time   `json:"updated_at"`
+}
+
+func (q *Queries) GetUserByIDForUpdate(ctx context.Context, id uuid.UUID) (GetUserByIDForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getUserByIDForUpdate, id)
+	var i GetUserByIDForUpdateRow
 	err := row.Scan(
 		&i.ID,
 		&i.FullName,
@@ -203,8 +276,14 @@ func (q *Queries) IncrementUserTokenVersion(ctx context.Context, id uuid.UUID) (
 const listUsers = `-- name: ListUsers :many
 SELECT id, full_name, email, role, status, token_version, mfa_enabled, created_at, updated_at
 FROM users
-ORDER BY created_at DESC LIMIT 10
+ORDER BY created_at DESC
+LIMIT $1 OFFSET $2
 `
+
+type ListUsersParams struct {
+	Limit  int32 `json:"limit"`
+	Offset int32 `json:"offset"`
+}
 
 type ListUsersRow struct {
 	ID           uuid.UUID `json:"id"`
@@ -218,8 +297,8 @@ type ListUsersRow struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
-func (q *Queries) ListUsers(ctx context.Context) ([]ListUsersRow, error) {
-	rows, err := q.db.Query(ctx, listUsers)
+func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUsersRow, error) {
+	rows, err := q.db.Query(ctx, listUsers, arg.Limit, arg.Offset)
 	if err != nil {
 		return nil, err
 	}

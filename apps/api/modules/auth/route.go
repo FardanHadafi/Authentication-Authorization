@@ -8,7 +8,15 @@ import (
 	"github.com/go-redis/redis_rate/v10"
 )
 
-func RegisterRoutes(mux *http.ServeMux, handler AuthHandler, tokenManager shared.TokenManager, limiter *redis_rate.Limiter, revocationChecker shared.TokenRevocationChecker, permissionChecker shared.PermissionChecker) {
+func RegisterRoutes(
+	mux *http.ServeMux,
+	handler AuthHandler,
+	tokenManager shared.TokenManager,
+	limiter *redis_rate.Limiter,
+	revocationChecker shared.TokenRevocationChecker,
+	permissionChecker shared.PermissionChecker,
+) {
+	// Public Authentication Routes
 	mux.Handle("POST /api/auth/register", shared.Chain(
 		http.HandlerFunc(handler.Register),
 		shared.RateLimitMiddleware(limiter, shared.IPKey("register"), 10, time.Hour),
@@ -24,10 +32,6 @@ func RegisterRoutes(mux *http.ServeMux, handler AuthHandler, tokenManager shared
 	mux.Handle("POST /api/auth/refresh", shared.Chain(
 		http.HandlerFunc(handler.RefreshToken),
 		shared.RateLimitMiddleware(limiter, shared.IPKey("refresh"), 30, time.Minute),
-	))
-	mux.Handle("POST /api/auth/logout", shared.Chain(
-		http.HandlerFunc(handler.Logout),
-		shared.RateLimitMiddleware(limiter, shared.AutoKey("logout"), 30, time.Minute),
 	))
 	mux.Handle("POST /api/auth/forgot-password", shared.Chain(
 		http.HandlerFunc(handler.ForgotPassword),
@@ -50,7 +54,17 @@ func RegisterRoutes(mux *http.ServeMux, handler AuthHandler, tokenManager shared
 		shared.RateLimitMiddleware(limiter, shared.IPKey("mfa-verify"), 10, 15*time.Minute),
 	))
 
-	// Protected Routes
+	// Authenticated User Routes (RequireAuth + Immediate Revocation)
+	mux.Handle("POST /api/auth/logout", shared.Chain(
+		http.HandlerFunc(handler.Logout),
+		shared.RequireAuth(tokenManager, revocationChecker),
+		shared.RateLimitMiddleware(limiter, shared.UserKey("logout"), 30, time.Minute),
+	))
+	mux.Handle("POST /api/auth/change-password", shared.Chain(
+		http.HandlerFunc(handler.ChangePassword),
+		shared.RequireAuth(tokenManager, revocationChecker),
+		shared.RateLimitMiddleware(limiter, shared.UserKey("change-pass"), 5, 15*time.Minute),
+	))
 	mux.Handle("GET /api/auth/me", shared.Chain(
 		http.HandlerFunc(handler.GetProfile),
 		shared.RequireAuth(tokenManager, revocationChecker),
@@ -83,6 +97,12 @@ func RegisterRoutes(mux *http.ServeMux, handler AuthHandler, tokenManager shared
 		shared.RequireAuth(tokenManager, revocationChecker),
 		shared.RequirePermission(permissionChecker, "users:read"),
 		shared.RateLimitMiddleware(limiter, shared.UserKey("admin-users"), 30, time.Minute),
+	))
+	mux.Handle("PATCH /api/admin/users/{id}/status", shared.Chain(
+		http.HandlerFunc(handler.UpdateUserStatus),
+		shared.RequireAuth(tokenManager, revocationChecker),
+		shared.RequirePermission(permissionChecker, "users:write"),
+		shared.RateLimitMiddleware(limiter, shared.UserKey("admin-users-write"), 30, time.Minute),
 	))
 	mux.Handle("GET /api/admin/audit-logs", shared.Chain(
 		http.HandlerFunc(handler.ListAuditLogs),

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-redis/redis_rate/v10"
@@ -13,26 +14,151 @@ import (
 
 type KeyFunc func(r *http.Request) string
 
-func GetClientIP(r *http.Request) string {
-	if cfIP := r.Header.Get("CF-Connecting-IP"); cfIP != "" {
+// IPExtractor safely extracts the client IP address while resisting header spoofing.
+// Forwarded headers (CF-Connecting-IP, X-Real-IP, X-Forwarded-For) are ONLY honored
+// when r.RemoteAddr belongs to an explicitly configured trusted proxy CIDR.
+type IPExtractor struct {
+	trustedNets []*net.IPNet
+}
+
+// NewIPExtractor parses a list of CIDR ranges or single IP addresses into an IPExtractor.
+func NewIPExtractor(cidrs []string) (*IPExtractor, error) {
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, entry := range cidrs {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			_, ipNet, err := net.ParseCIDR(entry)
+			if err != nil {
+				return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", entry, err)
+			}
+			nets = append(nets, ipNet)
+		} else {
+			ip := net.ParseIP(entry)
+			if ip == nil {
+				return nil, fmt.Errorf("invalid trusted proxy IP %q", entry)
+			}
+			bits := 128
+			if v4 := ip.To4(); v4 != nil {
+				ip = v4
+				bits = 32
+			}
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		}
+	}
+	return &IPExtractor{trustedNets: nets}, nil
+}
+
+func (e *IPExtractor) isTrusted(ip net.IP) bool {
+	if e == nil || ip == nil {
+		return false
+	}
+	for _, n := range e.trustedNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseHostIP(raw string) (string, net.IP) {
+	raw = strings.TrimSpace(raw)
+	host, _, err := net.SplitHostPort(raw)
+	if err != nil {
+		host = raw
+	}
+	host = strings.Trim(host, "[]")
+	return host, net.ParseIP(host)
+}
+
+func validHeaderIP(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if ip := net.ParseIP(raw); ip != nil {
+		return ip.String()
+	}
+	return ""
+}
+
+// Extract returns the verified client IP address for request r.
+func (e *IPExtractor) Extract(r *http.Request) string {
+	remoteHost, remoteIP := parseHostIP(r.RemoteAddr)
+
+	// Never trust forwarded headers unless the immediate TCP peer is a trusted proxy
+	if !e.isTrusted(remoteIP) {
+		if remoteIP != nil {
+			return remoteIP.String()
+		}
+		return remoteHost
+	}
+
+	if cfIP := validHeaderIP(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
 		return cfIP
 	}
 
-	if xRealIP := r.Header.Get("X-Real-IP"); xRealIP != "" {
+	if xRealIP := validHeaderIP(r.Header.Get("X-Real-IP")); xRealIP != "" {
 		return xRealIP
 	}
 
 	if xForwarded := r.Header.Get("X-Forwarded-For"); xForwarded != "" {
-		first, _, _ := strings.Cut(xForwarded, ",")
-		return strings.TrimSpace(first)
+		// Walk right-to-left skipping trusted proxies to prevent client-injected XFF spoofing
+		parts := strings.Split(xForwarded, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			candidate := strings.TrimSpace(parts[i])
+			ip := net.ParseIP(candidate)
+			if ip == nil {
+				continue
+			}
+			if !e.isTrusted(ip) {
+				return ip.String()
+			}
+		}
+		// If every hop in XFF is trusted, take the leftmost valid IP
+		for _, p := range parts {
+			if ipStr := validHeaderIP(p); ipStr != "" {
+				return ipStr
+			}
+		}
 	}
 
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if remoteIP != nil {
+		return remoteIP.String()
+	}
+	return remoteHost
+}
+
+var (
+	ipExtractorMu      sync.RWMutex
+	defaultIPExtractor = mustDefaultIPExtractor()
+)
+
+func mustDefaultIPExtractor() *IPExtractor {
+	ext, err := NewIPExtractor([]string{"127.0.0.1/32", "::1/128"})
 	if err != nil {
-		return r.RemoteAddr
+		panic(err)
 	}
+	return ext
+}
 
-	return ip
+// ConfigureTrustedProxies updates the package-level IPExtractor used by GetClientIP.
+func ConfigureTrustedProxies(cidrs []string) error {
+	ext, err := NewIPExtractor(cidrs)
+	if err != nil {
+		return err
+	}
+	ipExtractorMu.Lock()
+	defaultIPExtractor = ext
+	ipExtractorMu.Unlock()
+	return nil
+}
+
+// GetClientIP extracts the real client IP while rejecting spoofed proxy headers from untrusted peers.
+func GetClientIP(r *http.Request) string {
+	ipExtractorMu.RLock()
+	ext := defaultIPExtractor
+	ipExtractorMu.RUnlock()
+	return ext.Extract(r)
 }
 
 // IPKey menghasilkan kunci rate limit berdasarkan IP murni

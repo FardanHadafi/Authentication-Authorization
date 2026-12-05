@@ -75,3 +75,32 @@ func TestAuditLogger_AsyncLoggingAndShutdown(t *testing.T) {
 		t.Fatalf("expected action auth.logout, got %s", mockQ.created[1].Action)
 	}
 }
+
+func TestAuditLogger_ConcurrentLogAndShutdownNoPanic(t *testing.T) {
+	mockQ := &mockQuerierForAudit{}
+	auditLogger := NewAuditLogger(mockQ, nil, 64)
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				auditLogger.Log(context.Background(), AuditEntry{
+					Action:       "auth.concurrent",
+					ResourceType: "session",
+					Status:       "success",
+				})
+			}
+		}()
+	}
+
+	time.Sleep(5 * time.Millisecond)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := auditLogger.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("expected clean concurrent shutdown, got %v", err)
+	}
+
+	wg.Wait()
+}

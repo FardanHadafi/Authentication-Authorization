@@ -1,11 +1,18 @@
 import { RegisterSchema } from '#lib/schemas/auth.ts';
-import { fail, type Actions } from '@sveltejs/kit';
+import { buildBackendHeaders, getApiUrl, parseApiError } from '#lib/server/api.ts';
+import { fail, redirect, type Actions } from '@sveltejs/kit';
+import type { PageServerLoad } from './$types';
 import * as v from 'valibot';
 
-const API_URL = import.meta.env.VITE_API_URL!;
+export const load: PageServerLoad = async ({ locals }) => {
+	if (locals.user) {
+		redirect(303, '/dashboard');
+	}
+};
 
 export const actions: Actions = {
-	default: async ({ request, fetch }) => {
+	default: async (event) => {
+		const { request, fetch } = event;
 		const formData = await request.formData();
 		const result = v.safeParse(RegisterSchema, Object.fromEntries(formData));
 		if (!result.success) {
@@ -14,11 +21,10 @@ export const actions: Actions = {
 			});
 		}
 
-		// Teruskan ke Go backend (/api/auth/register)
 		try {
-			const response = await fetch(`${API_URL}/auth/register`, {
+			const response = await fetch(`${getApiUrl()}/auth/register`, {
 				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
+				headers: buildBackendHeaders(event, { 'Content-Type': 'application/json' }),
 				body: JSON.stringify({
 					full_name: result.output.full_name,
 					email: result.output.email,
@@ -27,8 +33,8 @@ export const actions: Actions = {
 			});
 
 			if (!response.ok) {
-				const { error } = await response.json();
-				return fail(response.status, { message: error || 'Pendaftaran Gagal' });
+				const message = await parseApiError(response, 'Pendaftaran gagal');
+				return fail(response.status, { message });
 			}
 
 			return { success: true };

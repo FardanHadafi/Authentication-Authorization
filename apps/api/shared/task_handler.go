@@ -35,7 +35,7 @@ func (h *TaskHandler) HandleSendVerificationEmail(ctx context.Context, t *asynq.
 
 	h.logger.Info("Processing verification email task", "to", payload.ToEmail)
 
-	return h.mailer.SendVerificationEmail(payload.ToEmail, payload.FullName, payload.VerificationLink)
+	return h.mailer.SendVerificationEmail(ctx, payload.ToEmail, payload.FullName, payload.VerificationLink)
 }
 
 func (h *TaskHandler) HandleSendResetPasswordEmail(ctx context.Context, t *asynq.Task) error {
@@ -46,7 +46,7 @@ func (h *TaskHandler) HandleSendResetPasswordEmail(ctx context.Context, t *asynq
 
 	h.logger.Info("Processing reset password email task", "to", payload.ToEmail)
 
-	return h.mailer.SendResetPasswordEmail(payload.ToEmail, payload.FullName, payload.ResetLink)
+	return h.mailer.SendResetPasswordEmail(ctx, payload.ToEmail, payload.FullName, payload.ResetLink)
 }
 
 func (h *TaskHandler) HandleSendResendVerificationEmail(ctx context.Context, t *asynq.Task) error {
@@ -57,5 +57,5 @@ func (h *TaskHandler) HandleSendResendVerificationEmail(ctx context.Context, t *
 
 	h.logger.Info("Processing resend email verification task", "to", payload.ToEmail)
 
-	return h.mailer.SendResendVerificationEmail(payload.ToEmail, payload.FullName, payload.VerificationLink)
+	return h.mailer.SendResendVerificationEmail(ctx, payload.ToEmail, payload.FullName, payload.VerificationLink)
 }

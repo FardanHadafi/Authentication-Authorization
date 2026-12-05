@@ -3,14 +3,14 @@ package auth
 import "time"
 
 type CreateUserRequest struct {
-	FullName     string `json:"full_name" validate:"required,min=2,max=255"`
-	Email        string `json:"email" validate:"required,email,min=1,max=255"`
-	PasswordHash string `json:"password" validate:"required,min=8,max=255"`
+	FullName string `json:"full_name" validate:"required,min=2,max=255"`
+	Email    string `json:"email" validate:"required,email,min=1,max=255"`
+	Password string `json:"password" validate:"required,min=8,max=128"`
 }
 
 type LoginUserRequest struct {
 	Email    string `json:"email" validate:"required,email,min=1,max=255"`
-	Password string `json:"password" validate:"required,min=8,max=255"`
+	Password string `json:"password" validate:"required,min=8,max=128"`
 }
 
 type RefreshTokenRequest struct {
@@ -27,8 +27,18 @@ type ForgotPasswordRequest struct {
 
 type ResetPasswordRequest struct {
 	Token              string `json:"token" validate:"required"`
-	NewPassword        string `json:"new_password" validate:"required,min=8,max=255"`
-	ConfirmNewPassword string `json:"confirm_new_password" validate:"required,eqfield=NewPassword,min=8,max=255"`
+	NewPassword        string `json:"new_password" validate:"required,min=8,max=128"`
+	ConfirmNewPassword string `json:"confirm_new_password" validate:"required,eqfield=NewPassword,min=8,max=128"`
+}
+
+type ChangePasswordRequest struct {
+	CurrentPassword    string `json:"current_password" validate:"required,min=8,max=128"`
+	NewPassword        string `json:"new_password" validate:"required,min=8,max=128"`
+	ConfirmNewPassword string `json:"confirm_new_password" validate:"required,eqfield=NewPassword,min=8,max=128"`
+}
+
+type UpdateUserStatusRequest struct {
+	Status string `json:"status" validate:"required,oneof=active suspended"`
 }
 
 type ResendVerificationEmailRequest struct {
@@ -43,6 +53,10 @@ type ResendVerificationEmailResponse struct {
 	Message string `json:"message"`
 }
 
+type MessageResponse struct {
+	Message string `json:"message"`
+}
+
 type UserResponse struct {
 	ID           string    `json:"id"`
 	FullName     string    `json:"full_name"`
@@ -53,6 +67,13 @@ type UserResponse struct {
 	MFAEnabled   bool      `json:"mfa_enabled"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type PaginatedUsersResponse struct {
+	Data       []UserResponse `json:"data"`
+	TotalCount int64          `json:"total_count"`
+	Page       int32          `json:"page"`
+	Limit      int32          `json:"limit"`
 }
 
 type AuthResponse struct {
@@ -104,12 +125,12 @@ type MFASetupResponse struct {
 }
 
 type MFAEnableRequest struct {
-	Code string `json:"code" validate:"required,len=6"`
+	Code string `json:"code" validate:"required,len=6,numeric"`
 }
 
 type MFADisableRequest struct {
-	Code     string `json:"code" validate:"required"`
-	Password string `json:"password" validate:"required"`
+	Code     string `json:"code" validate:"required,len=6,numeric"`
+	Password string `json:"password" validate:"required,min=8,max=128"`
 }
 
 type MFAVerifyRequest struct {

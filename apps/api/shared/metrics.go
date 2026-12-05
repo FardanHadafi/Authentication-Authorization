@@ -51,8 +51,8 @@ var (
 // MetricsMiddleware merekam metrik Prometheus untuk setiap incoming HTTP request
 func MetricsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Abaikan rekaman metrik untuk endpoint /metrics itu sendiri
-		if r.URL.Path == "/metrics" {
+		// Abaikan rekaman metrik untuk endpoint internal observability & health probes
+		if r.URL.Path == "/metrics" || r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -67,8 +67,8 @@ func MetricsMiddleware(next http.Handler) http.Handler {
 
 		duration := time.Since(start)
 
-		// Gunakan registered pattern jika ada agar label tidak meledak (high cardinality)
-		path := r.URL.Path
+		// Gunakan registered ServeMux pattern untuk mencegah Prometheus high-cardinality explosion pada 404 acak.
+		path := "unmatched"
 		if r.Pattern != "" {
 			path = r.Pattern
 		}

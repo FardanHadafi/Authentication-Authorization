@@ -4,7 +4,8 @@
 
 **A Production-Grade, High-Performance, Tier-1 Security & Identity Platform built in Go.**
 
-[![Go Version](https://img.shields.io/badge/Go-1.23%2B-00ADD8?style=for-the-badge&logo=go)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go)](https://golang.org)
+[![SvelteKit](https://img.shields.io/badge/SvelteKit-3-FF3E00?style=for-the-badge&logo=svelte)](https://svelte.dev)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-336791?style=for-the-badge&logo=postgresql)](https://www.postgresql.org)
 [![Redis](https://img.shields.io/badge/Redis-8.x-DC382D?style=for-the-badge&logo=redis)](https://redis.io)
 [![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-Tracing-4D56D1?style=for-the-badge&logo=opentelemetry)](https://opentelemetry.io)
@@ -42,11 +43,11 @@ Most web authentication tutorials leave severe architectural security and perfor
 | Challenge / Vulnerability | Standard Tutorial Approach | **This Enterprise Architecture** |
 | :--- | :--- | :--- |
 | **Password Storage** | Bcrypt (GPU-crackable, length limits) | **Argon2id (RFC 9106)**: Memory-hard hashing resistant to GPU/ASIC attacks. |
-| **Multi-Factor Auth (MFA)** | None | **RFC 6238 TOTP (Google Authenticator)** + 8 SHA-256 hashed single-use recovery codes. |
-| **Stolen JWT Tokens** | Token valid until 15m expiration | **Immediate Revocation**: PostgreSQL `token_version` + Redis JTI blacklist check in middleware. |
+| **Multi-Factor Auth (MFA)** | None | **RFC 6238 TOTP (Google Authenticator)** with **AES-256-GCM encrypted secrets**, replay protection, 5-attempt lockout, and 8 SHA-256 hashed single-use recovery codes (`SELECT ... FOR UPDATE`). |
+| **Stolen JWT Tokens** | Token valid until 15m expiration | **Immediate Revocation**: PostgreSQL `token_version` + Redis JTI blacklist (with DB fallback, fail-closed) + Refresh Token Reuse Detection. |
 | **Authorization Model** | Macro `if role == 'admin'` | **Granular PBAC**: Relational `roles`, `permissions`, and `role_permissions` with O(1) Redis Set caching. |
 | **CSRF & Cross-Site Attacks** | Relies solely on `SameSite` cookies | **Defense-in-Depth**: `Sec-Fetch-Site: cross-site` drop + Origin whitelist + Constant-Time Double Submit Cookie. |
-| **Security Compliance Logs** | Ephemeral console `fmt.Println` | **Immutable Audit Trail**: Async non-blocking worker queue to PostgreSQL `audit_logs` table. |
+| **Security Compliance Logs** | Ephemeral console `fmt.Println` | **Immutable Audit Trail**: Append-only PostgreSQL `audit_logs` protected by DB `BEFORE UPDATE OR DELETE` trigger + concurrency-safe async worker queue. |
 | **Database Mutations** | Autocommit multi-statement queries | **ACID Database Transactions (`RunInTx`)**: Atomic rollbacks on multi-table updates. |
 | **Redis Session Scaling** | Blocking `SCAN` with N round-trips | **O(1) Token Set Indexing**: Pipelined batch revocation via `user:<id>:refresh_tokens`. |
 | **System Observability** | Raw unstructured console logs | **Triple-Pillar Telemetry**: Prometheus metrics, OpenTelemetry traces to Tempo, Loki JSON logs to Grafana. |
@@ -183,38 +184,44 @@ All routes are fully documented in OpenAPI 3.0 specification ([`docs/openapi.yam
 ### Public & Authentication Endpoints
 | Method | Endpoint | Protection / Middleware | Purpose |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/auth/register` | Rate Limited (GCRA) | Register new user account; enqueues verification email. |
-| `GET` | `/api/auth/verify` | Public | Verify user account email address from link token. |
-| `POST` | `/api/auth/verify/resend` | Rate Limited (GCRA) | Resend email verification link token. |
-| `POST` | `/api/auth/login` | Rate Limited (GCRA) | Authenticate user; returns JWTs or triggers MFA challenge. |
-| `POST` | `/api/auth/mfa/verify` | Rate Limited (GCRA) | Verify MFA challenge via 6-digit TOTP or backup recovery code. |
-| `POST` | `/api/auth/refresh` | Public | Refresh token rotation (RTR) to issue new access & refresh pairs. |
-| `POST` | `/api/auth/forgot-password`| Rate Limited (Anti-Enumeration)| Request password reset email. |
-| `POST` | `/api/auth/reset-password` | Atomic Database Transaction | Reset password and revoke all active sessions. |
+| `GET` | `/api/auth/csrf` | Rate Limited (GCRA) | Generate `_csrf` cookie & token for Double-Submit CSRF defense. |
+| `POST` | `/api/auth/register` | Rate Limited (GCRA) | Register new user account atomically; enqueues verification email. |
+| `GET` | `/api/auth/verify` | Rate Limited (GCRA) | Verify pending account email atomically (`GetDel`) and redirect to frontend. |
+| `POST` | `/api/auth/resend-verification` | Rate Limited (Anti-Enumeration) | Resend email verification link token. |
+| `POST` | `/api/auth/login` | IP + Per-Account Lockout | Authenticate user (constant-time defense); returns JWTs or MFA challenge. |
+| `POST` | `/api/auth/mfa/verify` | IP + 5-Strike Token Lockout | Verify MFA challenge via TOTP (replay-protected) or recovery code; sets auth cookies. |
+| `POST` | `/api/auth/refresh` | Atomic RTR + Reuse Detection | Rotate refresh token atomically; revokes all sessions if token reuse is detected. |
+| `POST` | `/api/auth/forgot-password` | Rate Limited (Anti-Enumeration) | Request password reset email. |
+| `POST` | `/api/auth/reset-password` | Atomic DB TX + Token Bump | Reset password and revoke all active sessions immediately. |
 
 ### Authenticated & Security Endpoints
 | Method | Endpoint | Protection / Middleware | Purpose |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/auth/me` | `RequireAuth` (Revocation checked)| Retrieve authenticated user profile. |
-| `POST` | `/api/auth/logout` | `RequireAuth` (Revocation checked)| Revoke current session refresh token and delete cache. |
-| `POST` | `/api/auth/mfa/setup` | `RequireAuth` | Generate TOTP secret, QR URL, and 8 emergency backup codes. |
-| `POST` | `/api/auth/mfa/enable` | `RequireAuth` | Confirm first TOTP code and permanently activate 2FA. |
-| `POST` | `/api/auth/mfa/disable` | `RequireAuth` + Password Verify | Disable 2FA with dual password & TOTP confirmation. |
-| `GET` | `/api/auth/me/permissions`| `RequireAuth` | Retrieve all granular PBAC permissions for active role. |
+| `GET` | `/api/auth/me` | `RequireAuth` (Revocation checked) | Retrieve authenticated user profile. |
+| `POST` | `/api/auth/logout` | `RequireAuth` (JTI Blacklist) | Immediately blacklist Access Token JTI, revoke refresh token, clear cookies. |
+| `POST` | `/api/auth/change-password` | `RequireAuth` + Atomic DB TX | Change password, increment `token_version`, and revoke all sessions. |
+| `POST` | `/api/auth/mfa/setup` | `RequireAuth` | Generate encrypted TOTP secret, QR PNG data URL, and 8 recovery codes. |
+| `POST` | `/api/auth/mfa/enable` | `RequireAuth` | Confirm first TOTP code and store AES-256-GCM encrypted MFA secret in DB. |
+| `POST` | `/api/auth/mfa/disable` | `RequireAuth` + Dual Verify | Disable 2FA with password & TOTP confirmation. |
+| `GET` | `/api/auth/me/permissions` | `RequireAuth` | Retrieve all granular PBAC permissions for active role. |
 
 ### Administration & Operations
 | Method | Endpoint | Protection / Middleware | Purpose |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/auth/users` | `RequirePermission("users:read")` | List registered users with pagination. |
-| `GET` | `/api/auth/admin/audit-logs`| `RequirePermission("audit_logs:read")`| Query immutable SOC 2 compliance audit logs. |
-| `GET` | `/metrics` | Prometheus Scraper | Export real-time Prometheus HTTP & runtime metrics. |
+| `GET` | `/api/admin/users` | `RequirePermission("users:read")` | List registered users with pagination (`?page=&limit=`). |
+| `PATCH` | `/api/admin/users/{id}/status` | `RequirePermission("users:write")` | Activate or suspend a user (suspension immediately bumps `token_version` & revokes all sessions). |
+| `GET` | `/api/admin/audit-logs` | `RequirePermission("audit_logs:read")` | Query immutable SOC 2 compliance audit logs with pagination. |
+| `GET` | `/healthz` | Public Liveness Probe | Returns `200 OK` when the HTTP server process is alive. |
+| `GET` | `/readyz` | Public Readiness Probe | Verifies PostgreSQL and Redis connectivity (`200` / `503`). |
+| `GET` | `127.0.0.1:9091/metrics` | Isolated Internal Listener | Export Prometheus metrics off the public API port. |
 
 ---
 
 ## 🚦 Getting Started
 
 ### Prerequisites
-* **Go 1.23+** installed locally
+* **Go 1.27+** installed locally
+* **Bun** (for the SvelteKit 3 frontend in `apps/web`)
 * **Podman** or **Docker** with Compose support
 * **Goose** CLI (for database migrations):
   ```bash
@@ -226,8 +233,10 @@ All routes are fully documented in OpenAPI 3.0 specification ([`docs/openapi.yam
 git clone https://github.com/FardanHadafi/Authentication-Authorization.git
 cd Authentication-Authorization
 
-# Setup environment configuration
+# Setup environment configurations
+cp .env.example .env
 cp apps/api/.env.example apps/api/.env
+cp apps/web/.env.example apps/web/.env
 ```
 
 ### 2. Start Infrastructure Containers
@@ -253,18 +262,27 @@ goose -dir apps/api/migrations postgres "$DB_URL" up
 ```
 
 ### 4. Run Automated Test Suite
-Execute all unit and integration tests (asserting 100% pass rate):
+Execute Go tests with race detector & coverage, plus SvelteKit type checking:
 ```bash
 cd apps/api
-go test -v ./...
+go vet ./...
+go test -race -cover -v ./...
+
+cd ../web
+bun install --frozen-lockfile
+bun run check
 ```
 
-### 5. Launch the Application
+### 5. Launch the Application (Backend + Frontend)
 ```bash
+# Terminal 1: Go Backend API (:8080, internal metrics on 127.0.0.1:9091)
 cd apps/api
 go run ./cmd
+
+# Terminal 2: SvelteKit BFF Frontend (:5173)
+cd apps/web
+bun run dev
 ```
-The server will start listening on port `:8080`.
 
 ---
 

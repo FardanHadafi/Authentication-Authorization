@@ -9,13 +9,36 @@ services:
     restart: unless-stopped
     ports:
       - "${API_PORT:-8080}:8080"
+      - "127.0.0.1:9091:9091"
     environment:
-      DB_URL: "postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-12345}@postgres:5432/${POSTGRES_DB:-auth_db}?sslmode=disable"
-      REDIS_URL: "redis://redis:6379"
+      APP_ENV: "${APP_ENV:-development}"
+      API_PORT: "8080"
+      METRICS_ADDR: "0.0.0.0:9091"
+      APP_URL: "${APP_URL:-http://localhost:8080}"
+      FRONTEND_URL: "${FRONTEND_URL:-http://localhost:5173}"
+      DB_URL: "postgres://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}?sslmode=${DB_SSLMODE:-disable}"
       REDIS_ADDR: "redis:6379"
-      SMTP_HOST: "mailpit"
-      SMTP_PORT: 1025
-      SMTP_FROM: "crackerstudio@digital"
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-}"
+      JWT_SECRET: "${JWT_SECRET:?JWT_SECRET must be set}"
+      JWT_ISSUER: "${JWT_ISSUER:-auth-api}"
+      MFA_ENCRYPTION_KEY: "${MFA_ENCRYPTION_KEY:-}"
+      TOTP_ISSUER: "${TOTP_ISSUER:-AuthAPI}"
+      SMTP_HOST: "${SMTP_HOST:-mailpit}"
+      SMTP_PORT: "${SMTP_PORT:-1025}"
+      SMTP_FROM: "${SMTP_FROM:-noreply@example.com}"
+      SMTP_USERNAME: "${SMTP_USERNAME:-}"
+      SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
+      SMTP_TLS_POLICY: "${SMTP_TLS_POLICY:-opportunistic}"
+      TEMPO_ENDPOINT: "tempo:4317"
+      TEMPO_TLS: "${TEMPO_TLS:-false}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      CSRF_ALLOWED_ORIGINS: "${CSRF_ALLOWED_ORIGINS:-}"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     depends_on:
       postgres:
         condition: service_healthy

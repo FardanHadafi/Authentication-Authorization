@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strings"
 )
@@ -20,38 +19,53 @@ type CSRFConfig struct {
 	ExcludedPaths       []string
 }
 
-func DefaultCSRFConfig() CSRFConfig {
-	origins := []string{
-		"http://localhost:5173",
-		"http://localhost:8080",
-		"http://127.0.0.1:5173",
-		"http://127.0.0.1:8080",
+// NewCSRFConfig constructs CSRFConfig strictly from the centralized Config struct.
+// Localhost origins are ONLY included in non-production environments.
+func NewCSRFConfig(cfg Config) CSRFConfig {
+	var origins []string
+
+	if !cfg.IsProduction() {
+		origins = append(origins,
+			"http://localhost:5173",
+			"http://localhost:8080",
+			"http://127.0.0.1:5173",
+			"http://127.0.0.1:8080",
+		)
 	}
 
-	if frontendURL := os.Getenv("FRONTEND_URL"); frontendURL != "" {
-		origins = append(origins, strings.TrimRight(frontendURL, "/"))
-	}
-	if appURL := os.Getenv("APP_URL"); appURL != "" {
-		origins = append(origins, strings.TrimRight(appURL, "/"))
-	}
-	if customOrigins := os.Getenv("CSRF_ALLOWED_ORIGINS"); customOrigins != "" {
-		for o := range strings.SplitSeq(customOrigins, ",") {
-			if trimmed := strings.TrimSpace(o); trimmed != "" {
-				origins = append(origins, strings.TrimRight(trimmed, "/"))
-			}
+	addOrigin := func(raw string) {
+		raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+		if raw == "" || raw == "*" {
+			return
+		}
+		if !slices.Contains(origins, raw) {
+			origins = append(origins, raw)
 		}
 	}
 
-	enforceDoubleSubmit := os.Getenv("CSRF_ENFORCE_DOUBLE_SUBMIT") == "true"
+	addOrigin(cfg.FrontendURL)
+	addOrigin(cfg.AppURL)
+	for _, o := range cfg.CSRFAllowedOrigins {
+		addOrigin(o)
+	}
 
 	return CSRFConfig{
 		AllowedOrigins:      origins,
-		AllowMissingOrigin:  true,
-		EnforceDoubleSubmit: enforceDoubleSubmit,
+		AllowMissingOrigin:  !cfg.IsProduction(),
+		EnforceDoubleSubmit: cfg.EffectiveCSRFEnforceDoubleSubmit(),
 		CookieName:          CSRFCookieName,
 		HeaderName:          CSRFHeaderName,
-		ExcludedPaths:       []string{"/metrics"},
+		ExcludedPaths:       []string{"/metrics", "/healthz", "/readyz"},
 	}
+}
+
+// DefaultCSRFConfig returns a safe development default CSRFConfig (kept for backwards compatibility).
+func DefaultCSRFConfig() CSRFConfig {
+	return NewCSRFConfig(Config{
+		AppEnv:      "development",
+		AppURL:      "http://localhost:8080",
+		FrontendURL: "http://localhost:5173",
+	})
 }
 
 func GenerateCSRFToken() (string, error) {
@@ -81,15 +95,25 @@ func isOriginAllowed(rawOrigin, host string, allowedOrigins []string) bool {
 
 	// 1. Cek kecocokan dengan host server (same-origin default)
 	host = strings.ToLower(host)
-	if rawOrigin == "http://"+host || rawOrigin == "https://"+host {
+	if host != "" && (rawOrigin == "http://"+host || rawOrigin == "https://"+host) {
 		return true
 	}
 
-	// 2. Cek terhadap daftar whitelist menggunakan slices.ContainsFunc
+	// 2. Cek terhadap daftar whitelist
 	return slices.ContainsFunc(allowedOrigins, func(allowed string) bool {
 		allowed = strings.ToLower(strings.TrimRight(allowed, "/"))
-		return allowed == "*" || allowed == rawOrigin
+		return allowed != "" && allowed != "*" && allowed == rawOrigin
 	})
+}
+
+func hasAuthCookies(r *http.Request) bool {
+	if c, err := r.Cookie(AccessTokenCookieName); err == nil && c.Value != "" {
+		return true
+	}
+	if c, err := r.Cookie(RefreshTokenCookieName); err == nil && c.Value != "" {
+		return true
+	}
+	return false
 }
 
 // CSRFMiddleware menyediakan proteksi CSRF Defense-in-Depth multi-lapis:
@@ -112,7 +136,7 @@ func CSRFMiddleware(cfg CSRFConfig) Middleware {
 				return
 			}
 
-			// 2. Bypass untuk Excluded Paths (seperti /metrics)
+			// 2. Bypass untuk Excluded Paths (seperti /metrics, /healthz, /readyz)
 			if slices.Contains(cfg.ExcludedPaths, r.URL.Path) {
 				next.ServeHTTP(w, r)
 				return
@@ -140,7 +164,7 @@ func CSRFMiddleware(cfg CSRFConfig) Middleware {
 						WriteError(w, http.StatusForbidden, "untrusted referer blocked by CSRF defense")
 						return
 					}
-				} else if !cfg.AllowMissingOrigin {
+				} else if !cfg.AllowMissingOrigin && hasAuthCookies(r) {
 					WriteError(w, http.StatusForbidden, "missing origin and referer headers")
 					return
 				}
@@ -158,7 +182,7 @@ func CSRFMiddleware(cfg CSRFConfig) Middleware {
 					WriteError(w, http.StatusForbidden, "invalid or missing CSRF token")
 					return
 				}
-			} else if cfg.EnforceDoubleSubmit {
+			} else if cfg.EnforceDoubleSubmit && (hasAuthCookies(r) || r.Header.Get("Authorization") == "") {
 				WriteError(w, http.StatusForbidden, "CSRF cookie not found")
 				return
 			}

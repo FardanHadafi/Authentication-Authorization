@@ -49,15 +49,11 @@
 				>
 					<h2 class="text-base font-semibold">Registrasi Berhasil!</h2>
 					<p class="mt-1 text-sm text-muted-foreground">
-						Silakan periksa kotak masuk email Anda (buka Mailpit di
-						<a
-							href="http://localhost:8025"
-							target="_blank"
-							class="font-medium text-foreground underline"
-						>
-							localhost:8025
-						</a>) untuk memverifikasi akun Anda.
+						Kami telah mengirimkan tautan aktivasi ke alamat email Anda. Silakan periksa kotak masuk atau folder spam untuk memverifikasi akun Anda.
 					</p>
+					<div class="mt-4">
+						<Button href="/login" variant="outline" class="w-full">Kembali ke Halaman Masuk</Button>
+					</div>
 				</section>
 			{:else}
 				{#if form?.message}
